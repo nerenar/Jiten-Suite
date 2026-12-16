@@ -13,12 +13,12 @@ try:
 except Exception:  # pragma: no cover - depends on the machine
     Collection = None
 
-from jiten_sync import mapping
-from jiten_sync.client import JitenError, JitenUser
-from jiten_sync.settings import DeckSync, NoteTypeMapping, Settings
-from jiten_sync.snapshot import SnapshotStore
-from jiten_sync import sync as sync_module
-from jiten_sync.sync import SyncRunner, split_by_size
+from jiten_suite.sync import mapping
+from jiten_suite.client import JitenError, JitenUser
+from jiten_suite.settings import DeckSync, NoteTypeMapping, Settings
+from jiten_suite.sync.snapshot import SnapshotStore
+from jiten_suite.sync import sync as sync_module
+from jiten_suite.sync.sync import SyncRunner, split_by_size
 
 
 class InlineExecutor:
@@ -464,6 +464,19 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.missing_decks, ["Gone"])
 
+    def test_prune_missing_decks_removes_deleted_decks_only(self):
+        from jiten_suite.sync.collect import prune_missing_decks
+
+        live_count = len(self.settings.decks)
+        self.settings.decks.append(DeckSync(deck_id=999_999, deck_name="Gone", note_types={}))
+        self.assertEqual(prune_missing_decks(None, self.settings), [])
+        self.assertEqual(len(self.settings.decks), live_count + 1)
+
+        removed = prune_missing_decks(self.col, self.settings)
+        self.assertEqual(removed, ["Gone"])
+        self.assertEqual(len(self.settings.decks), live_count)
+        self.assertEqual(prune_missing_decks(self.col, self.settings), [])
+
     def test_automatic_push_shows_no_progress_window(self):
         labels = []
         original = self.runner.executor.run
@@ -480,7 +493,7 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(self.results[-1].automatic)
 
     def test_stops_between_chunks_when_anki_closes(self):
-        from jiten_sync import sync as sync_module
+        from jiten_suite.sync import sync as sync_module
 
         for word in ("猫", "犬", "鳥"):
             self.make_review(self.card_of(self.add_note(word, "x", self.mining)).id)
@@ -613,7 +626,7 @@ class SyncTests(unittest.TestCase):
         self.assertIn('note type "Gone" no longer exists', result.config_problems[0])
 
     def runner_key(self):
-        from jiten_sync.snapshot import profile_key
+        from jiten_suite.sync.snapshot import profile_key
         return profile_key("User 1", self.settings.base_url, "user-1")
 
     def confirming(self, answer=True):
@@ -913,7 +926,7 @@ class SyncTests(unittest.TestCase):
 
     def test_cancelled_and_confirm_summaries_do_not_say_failed(self):
         from collections import Counter
-        from jiten_sync.sync import PushResult
+        from jiten_suite.sync.sync import PushResult
         self.assertEqual(PushResult(ok=False, error="Sync cancelled.", error_kind="cancelled").summary(),
                          "Jiten: Sync cancelled.")
         self.assertNotIn("failed", PushResult(ok=False, error="Waiting...", error_kind="confirm").summary())
@@ -923,7 +936,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(
             PushResult(ok=True, cards_sent=600, imported=100, updated=0,
                        unmatched_words=["あ", "い"], unmatched_total=520).summary(),
-            "Jiten: sent 600 cards (100 new, 0 updated), 520 words not found (see Tools → Jiten Sync…).",
+            "Jiten: sent 600 cards (100 new, 0 updated), 520 words not found (see Tools → Jiten → Settings…).",
         )
 
     def test_failed_full_resync_does_not_wipe_existing_snapshot(self):
@@ -1066,6 +1079,104 @@ class SyncTests(unittest.TestCase):
         cancelled = self.push()
         self.assertEqual(cancelled.error_kind, "cancelled")
         self.assertEqual(self.store.get_meta("User 1"), prev_meta)
+
+    def test_embedded_jiten_ids_skip_resolve_preserve_homographs_and_send_ids(self):
+        c1 = self.card_of(self.add_note("はし", "はし<!-- jiten:1001:1 -->", self.mining)).id
+        c2 = self.card_of(self.add_note("はし", "はし<!-- jiten:1002:2 -->", self.mining)).id
+        self.make_review(c1)
+        self.make_review(c2)
+
+        self.confirming(answer=True)
+        result = self.push()
+        self.assertTrue(result.ok)
+        self.assertEqual(self.jiten.resolve_calls, [])
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.asked[0].cards_to_send, 2)
+        self.assertEqual(self.asked[0].unmatched, 0)
+        self.assertEqual(result.cards_sent, 2)
+
+        sent_cards = [entry["Card"] for req in self.jiten.requests for entry in req["entries"]]
+        by_id = {(c["WordId"], c["ReadingIndex"]): c for c in sent_cards}
+        self.assertEqual(set(by_id.keys()), {(1001, 1), (1002, 2)})
+        self.assertEqual(by_id[(1001, 1)]["Word"], "はし")
+        self.assertEqual(by_id[(1002, 2)]["Word"], "はし")
+        self.assertEqual(self.store.load_owners(self.runner_key()), {(1001, 1): c1, (1002, 2): c2})
+
+        # A non-embedded duplicate resolving to (1001, 1) hits resolve_words and folds under c1's ownership.
+        c3 = self.card_of(self.add_note("はし", "はし", self.mining)).id
+        self.make_review(c3)
+        self.jiten.ids[("はし", "はし")] = (1001, 1)
+        second = self.push()
+        self.assertTrue(second.ok)
+        self.assertEqual(self.jiten.resolve_calls, [[("はし", "はし")]])
+        self.assertEqual(second.cards_sent, 0)
+        self.assertEqual(second.shared_cards, 1)
+        self.assertEqual(self.store.load_owners(self.runner_key())[(1001, 1)], c1)
+
+    def test_preview_newest_reviews_matches_same_second_shift(self):
+        from jiten_suite.sync import collect, mapping
+
+        card = self.card_of(self.add_note("猫", "ねこ", self.mining))
+        cid = int(card.id)
+        # Two rated reviews in the exact same epoch second (1_700_000_000.100 and .500).
+        self.col.db.execute(
+            "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)"
+            " values (?, ?, -1, 1, 0, 0, 2500, 1000, 0), (?, ?, -1, 3, 1, 0, 2500, 1000, 0)",
+            1_700_000_000_100,
+            cid,
+            1_700_000_000_500,
+            cid,
+        )
+        preview_ts = collect.newest_reviews(self.col, [cid])[cid]
+        expected_ts = mapping.review_times(
+            [
+                mapping.RevlogRow(id=1_700_000_000_100, ease=1, time=1000, type=0),
+                mapping.RevlogRow(id=1_700_000_000_500, ease=3, time=1000, type=0),
+            ]
+        )[-1]
+        self.assertEqual(preview_ts, expected_ts)
+        self.assertEqual(preview_ts, 1_700_000_001.0)
+
+    def test_running_sync_stops_between_batches_if_disabled_or_key_removed(self):
+        for word in ("猫", "犬", "鳥"):
+            self.make_review(self.card_of(self.add_note(word, "x", self.mining)).id)
+        original = sync_module.MAX_REQUEST_BYTES
+        sync_module.MAX_REQUEST_BYTES = 1
+        real_import = self.jiten.import_cards
+
+        def import_and_disable(entries, parse_words, **kwargs):
+            res = real_import(entries, parse_words, **kwargs)
+            self.settings.sync_enabled = False
+            self.settings.api_key = ""
+            return res
+
+        self.jiten.import_cards = import_and_disable
+        try:
+            result = self.push()
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error_kind, "stopped")
+            self.assertEqual(len(self.jiten.requests), 1)
+            self.assertEqual(result.cards_sent, 1)
+        finally:
+            sync_module.MAX_REQUEST_BYTES = original
+
+    def test_sync_skips_card_moved_or_edited_after_preview(self):
+        note = self.add_note("猫", "ねこ", self.mining)
+        cid = self.card_of(note).id
+        self.make_review(cid)
+
+        def confirm_and_mutate(_preview, on_proceed, _on_cancel):
+            live = self.col.get_note(note.id)
+            live["Front"] = "犬"
+            self.col.update_note(live)
+            self.col.set_deck([cid], self.other)
+            on_proceed()
+
+        self.runner.confirm = confirm_and_mutate
+        result = self.push()
+        self.assertTrue(result.ok)
+        self.assertEqual(result.cards_sent, 0)
+        self.assertEqual(self.jiten.requests, [])
 
 
 if __name__ == "__main__":

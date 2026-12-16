@@ -2,7 +2,7 @@
 
 import unittest
 
-from jiten_sync.settings import (
+from jiten_suite.settings import (
     DEFAULT_API_BASE,
     DeckSync,
     NoteTypeMapping,

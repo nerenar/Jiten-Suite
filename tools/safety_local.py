@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import (DAY_MS, AnkiFixture, Api, Checks, Syncer, deck, load_account, parse_ts,  # noqa: E402
                      rated_iso, same_instant, summary)
 
-from jiten_sync import collect  # noqa: E402
+from jiten_suite.sync import collect  # noqa: E402
 
 FSRS6_DEFAULTS = ("0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, 0.796, "
                   "1.4835, 0.0614, 0.2629, 1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542")
@@ -609,7 +609,7 @@ KANA_PAIRS = [("食べる", "たべる"), ("学校", "がっこう"), ("先生",
 def _wizard_payload(fx: AnkiFixture, cid: int, word: str, reading: str) -> dict:
     """What the site's AnkiConnect import sends for a card: review times to the millisecond, as
     JavaScript's toISOString writes them, with no same-second handling."""
-    from jiten_sync import mapping
+    from jiten_suite.sync import mapping
     card = collect._load_cards(fx.col, [cid])[0]
     rows = collect._load_revlog(fx.col, [cid]).get(cid, [])
     today, day_start = collect.anki_day(fx.col)
@@ -623,7 +623,7 @@ def _wizard_payload(fx: AnkiFixture, cid: int, word: str, reading: str) -> dict:
 
 
 def scenario_wizard_then_addon(accounts: Accounts, check: Checks) -> None:
-    from jiten_sync.client import JitenClient
+    from jiten_suite.client import JitenClient
     account = accounts.take()
     api = Api(account)
     fx = AnkiFixture()

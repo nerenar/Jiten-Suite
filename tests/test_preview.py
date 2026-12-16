@@ -1,6 +1,6 @@
 import unittest
 
-from jiten_sync.preview import LIST_LIMIT, _epoch, build
+from jiten_suite.sync.preview import LIST_LIMIT, _epoch, build
 
 
 class PreviewTests(unittest.TestCase):

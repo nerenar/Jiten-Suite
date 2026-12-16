@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from jiten_sync.snapshot import SnapshotStore, changed_cards, content_hash, profile_key, signature
+from jiten_suite.sync.snapshot import SnapshotStore, changed_cards, content_hash, profile_key, signature
 
 
 class SignatureTests(unittest.TestCase):
@@ -23,6 +23,10 @@ class SignatureTests(unittest.TestCase):
         self.assertNotEqual(content_hash("猫", "ねこ"), content_hash("猫", "びょう"))
         # The separator keeps "ab"+"c" and "a"+"bc" apart.
         self.assertNotEqual(content_hash("ab", "c"), content_hash("a", "bc"))
+        # Embedded ID leaves non-embedded hashes unchanged and distinguishes different IDs.
+        self.assertEqual(content_hash("猫", "ねこ"), content_hash("猫", "ねこ", None))
+        self.assertNotEqual(content_hash("猫", "ねこ"), content_hash("猫", "ねこ", (100, 0)))
+        self.assertNotEqual(content_hash("猫", "ねこ", (100, 0)), content_hash("猫", "ねこ", (100, 1)))
 
 
 class ChangedCardsTests(unittest.TestCase):

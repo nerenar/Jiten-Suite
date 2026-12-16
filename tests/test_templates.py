@@ -7,7 +7,7 @@ try:
 except Exception:  # pragma: no cover - depends on the machine
     Collection = None
 
-from jiten_sync.collect import front_fields, sample_notes
+from jiten_suite.sync.collect import front_fields, sample_notes
 
 
 class FrontFieldsTests(unittest.TestCase):

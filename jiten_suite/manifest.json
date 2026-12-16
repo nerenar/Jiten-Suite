@@ -1,0 +1,6 @@
+{
+    "package": "jiten_suite",
+    "name": "Jiten Suite",
+    "min_point_version": 231000,
+    "conflicts": ["jiten_sync"]
+}

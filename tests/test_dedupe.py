@@ -2,8 +2,8 @@ import os
 import tempfile
 import unittest
 
-from jiten_sync.dedupe import OWNER, SHARED, plan
-from jiten_sync.snapshot import SnapshotStore
+from jiten_suite.sync.dedupe import OWNER, SHARED, plan
+from jiten_suite.sync.snapshot import SnapshotStore
 
 A = (1, 0)
 
@@ -81,6 +81,21 @@ class PlanTests(unittest.TestCase):
         texts = {10: ("未知", ""), 11: ("未知", "")}
         p = self.run_plan(texts, {10: 1, 11: 1}, {("未知", ""): None})
         self.assertEqual(p.shared, set())
+
+    def test_embedded_ids_separate_homographs_and_dedupe_with_resolved(self):
+        texts = {10: ("はし", "はし"), 11: ("はし", "はし"), 12: ("はし", "はし")}
+        # Cards 10 and 11 have distinct embedded IDs; card 12 resolved via API to the same word as card 10.
+        p = plan(
+            {10: "a", 11: "b", 12: "c"},
+            texts,
+            {10: 5, 11: 2, 12: 1},
+            {("はし", "はし"): (1001, 1)},
+            {},
+            embedded_ids={10: (1001, 1), 11: (1002, 2)},
+        )
+        self.assertEqual(p.owners, {(1001, 1): 10, (1002, 2): 11})
+        self.assertEqual(p.shared, {12})
+        self.assertEqual(p.owner_of, {12: 10})
 
 
 class ResolvedCacheTests(unittest.TestCase):

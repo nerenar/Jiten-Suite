@@ -34,8 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import (DAY_MS, AnkiFixture, Api, Checks, Syncer, deck, load_account, parse_ts,  # noqa: E402
                      rated_iso, summary)
 
-from jiten_sync import collect, mapping  # noqa: E402
-from jiten_sync.snapshot import profile_key  # noqa: E402
+from jiten_suite.sync import collect, mapping  # noqa: E402
+from jiten_suite.sync.snapshot import profile_key  # noqa: E402
 
 
 def second(ts: str) -> int:

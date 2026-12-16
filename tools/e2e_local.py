@@ -27,10 +27,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from anki.collection import Collection  # noqa: E402
 
-from jiten_sync.client import JitenClient  # noqa: E402
-from jiten_sync.settings import DeckSync, NoteTypeMapping, Settings  # noqa: E402
-from jiten_sync.snapshot import SnapshotStore  # noqa: E402
-from jiten_sync.sync import SyncRunner  # noqa: E402
+from jiten_suite.client import JitenClient  # noqa: E402
+from jiten_suite.settings import DeckSync, NoteTypeMapping, Settings  # noqa: E402
+from jiten_suite.sync.snapshot import SnapshotStore  # noqa: E402
+from jiten_suite.sync.sync import SyncRunner  # noqa: E402
 
 DAY_MS = 86_400_000
 REVIEW, LEARNING, MASTERED, BLACKLISTED = 2, 1, 5, 4

@@ -20,10 +20,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from anki.collection import Collection  # noqa: E402
 
-from jiten_sync.client import JitenClient  # noqa: E402
-from jiten_sync.settings import DeckSync, NoteTypeMapping, Settings  # noqa: E402
-from jiten_sync.snapshot import SnapshotStore  # noqa: E402
-from jiten_sync.sync import PushResult, SyncRunner  # noqa: E402
+from jiten_suite.client import JitenClient  # noqa: E402
+from jiten_suite.settings import DeckSync, NoteTypeMapping, Settings  # noqa: E402
+from jiten_suite.sync.snapshot import SnapshotStore  # noqa: E402
+from jiten_suite.sync.sync import PushResult, SyncRunner  # noqa: E402
 
 DAY_MS = 86_400_000
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -233,7 +233,7 @@ def deck(deck_id: int, name: str, model: dict, word: str, reading: str = "", ord
 
 def rated_iso(ms_list: list[int]) -> list[str]:
     """Anki review ids → the timestamps the add-on sends (same-second collisions nudged)."""
-    from jiten_sync.mapping import RevlogRow, review_times, _safe_iso
+    from jiten_suite.sync.mapping import RevlogRow, review_times, _safe_iso
     rows = [RevlogRow(id=m, ease=3, time=0, type=1, factor=2500) for m in ms_list]
     return [_safe_iso(t) for t in review_times(rows)]
 

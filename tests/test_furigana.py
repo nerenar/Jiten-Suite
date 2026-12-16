@@ -1,6 +1,6 @@
 import unittest
 
-from jiten_sync.furigana import furigana_to_reading, strip_ruby, word_from_field
+from jiten_suite.sync.furigana import furigana_to_reading, strip_ruby, word_from_field
 
 
 class StripRubyTests(unittest.TestCase):
@@ -163,6 +163,16 @@ class HtmlRubyTests(unittest.TestCase):
         self.assertEqual(furigana_to_reading("<ruby>食<rt>た</rt>べる</ruby>"), "たべる")
         self.assertEqual(furigana_to_reading("<ruby>お<rt></rt>茶<rt>ちゃ</rt></ruby>"), "おちゃ")
         self.assertEqual(furigana_to_reading("<ruby>読<rt>よ</rt>み<rt></rt>方<rt>かた</rt></ruby>"), "よみかた")
+
+    def test_yomitan_pitch_accent_list_takes_first_item(self):
+        html_list = "<ol><li><span>せ</span><span>ん</span><span>や</span><span>く</span></li><li><span>せんやく</span></li></ol>"
+        self.assertEqual(furigana_to_reading(html_list), "せんやく")
+
+    def test_migaku_curly_pipe_and_comma_pitch(self):
+        self.assertEqual(word_from_field("{[受|う]け[入|い]れる;Y4,0}"), "受け入れる")
+        self.assertEqual(furigana_to_reading("{[受|う]け[入|い]れる;Y4,0}"), "うけいれる")
+        self.assertEqual(word_from_field("猫[ねこ,h]"), "猫")
+        self.assertEqual(furigana_to_reading("猫[ねこ,h]"), "ねこ")
 
 
 if __name__ == "__main__":

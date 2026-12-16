@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from jiten_sync.backup import RETRY_BACKOFF, AutoBackup, profile_backup_dir, save_and_prune
-from jiten_sync.settings import DeckSync, Settings
-from jiten_sync.snapshot import SnapshotStore
+from jiten_suite.sync.backup import RETRY_BACKOFF, AutoBackup, profile_backup_dir, save_and_prune
+from jiten_suite.settings import DeckSync, Settings
+from jiten_suite.sync.snapshot import SnapshotStore
 
 
 class FakeClient:
@@ -71,7 +71,7 @@ class AutoBackupTests(unittest.TestCase):
         self.store = SnapshotStore(os.path.join(self.dir.name, "state.sqlite"))
         self.backup_root = os.path.join(self.dir.name, "backups")
         self.clock = 1_700_000_000.0
-        self.settings = Settings(api_key="ak_test", auto_backup="off", backup_keep=3,
+        self.settings = Settings(api_key="ak_test", setup_done=True, auto_backup="off", backup_keep=3,
                                  decks=[DeckSync(deck_id=1, deck_name="Deck")])
         self.client = FakeClient()
         self.notices = []
@@ -147,7 +147,7 @@ class AutoBackupTests(unittest.TestCase):
     def test_disk_full_notifies_and_backs_off(self):
         self.settings.auto_backup = "daily"
         ab = self._make()
-        with patch("jiten_sync.backup.save_and_prune", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+        with patch("jiten_suite.sync.backup.save_and_prune", side_effect=OSError(errno.ENOSPC, "No space left on device")):
             self.assertTrue(ab.maybe_run())
         self.assertEqual(len(self.notices), 1)
         self.assertIn("No space left", self.notices[0])
@@ -160,12 +160,23 @@ class AutoBackupTests(unittest.TestCase):
         self.assertTrue(ab.maybe_run())
         self.assertEqual(ab.status()["last_error"], "")
 
-    def test_skips_when_key_paused_or_closing_or_no_decks(self):
+    def test_skips_when_key_paused_or_closing_and_runs_without_decks(self):
         self.settings.auto_backup = "daily"
         self.assertFalse(self._make(paused_for_key=lambda: True).maybe_run())
         self.assertFalse(self._make(anki_closing=lambda: True).maybe_run())
         self.settings.decks = []
-        self.assertFalse(self._make().maybe_run())
+        self.assertTrue(self._make().maybe_run())
+
+    def test_prune_never_deletes_manually_named_backups(self):
+        with tempfile.TemporaryDirectory() as d:
+            manual = os.path.join(d, "jiten-backup-before-upgrade.json")
+            with open(manual, "w", encoding="utf-8") as f:
+                f.write('{"manual": true}')
+            for idx in range(4):
+                save_and_prune(d, b'{"auto": 1}', keep=2, now=1_700_000_000 + idx * 86400)
+            self.assertTrue(os.path.exists(manual))
+            auto_files = [n for n in os.listdir(d) if n != "jiten-backup-before-upgrade.json"]
+            self.assertEqual(len(auto_files), 2)
 
     def test_changing_api_key_clears_stale_error_and_backs_up_immediately(self):
         self.settings.auto_backup = "daily"

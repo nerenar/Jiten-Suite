@@ -9,17 +9,30 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from aqt.qt import QApplication
-    from jiten_sync import ui as ui_module
-    from jiten_sync.ui import DeckDialog, PreviewDialog, SettingsDialog
+    from jiten_suite import settings_ui as settings_ui_module
+    from jiten_suite.settings_ui import SettingsDialog
+    from jiten_suite.setup_ui import WelcomeDialog
+    from jiten_suite.sync import ui as ui_module
+    from jiten_suite.sync.ui import DeckDialog, PreviewDialog
 except Exception:  # pragma: no cover - depends on the machine
     QApplication = None
+    settings_ui_module = None
+    SettingsDialog = None
+    WelcomeDialog = None
     ui_module = None
     DeckDialog = None
     PreviewDialog = None
-    SettingsDialog = None
 
-from jiten_sync.preview import Preview
-from jiten_sync.settings import DEFAULT_API_BASE, DeckSync, NoteTypeMapping, Settings
+from jiten_suite.settings import (
+    DEFAULT_API_BASE,
+    CardInfoSettings,
+    CoverageSettings,
+    DeckSync,
+    ImporterSettings,
+    NoteTypeMapping,
+    Settings,
+)
+from jiten_suite.sync.preview import Preview
 
 
 class _DummyDecks:
@@ -49,6 +62,37 @@ class SettingsDialogBackupTests(unittest.TestCase):
             on_backup=on_backup,
         )
 
+    def test_account_stays_open_while_entering_first_key(self):
+        dialog = self._make_dialog()
+        self.addCleanup(dialog.force_close)
+        self.assertFalse(dialog.account_details.isHidden())
+        dialog.key_edit.setText("ak_new")
+        self.assertFalse(dialog.account_details.isHidden())
+        self.assertTrue(dialog._key_hint.isHidden())
+
+    def test_saved_account_collapses_without_losing_edits_or_exposing_key(self):
+        dialog = self._make_dialog(settings=Settings(api_key="ak_saved"))
+        self.addCleanup(dialog.force_close)
+        self.assertTrue(dialog.account_details.isHidden())
+        self.assertTrue(dialog.account_summary.isHidden())
+        self.assertEqual(dialog.account_summary.text(), "")
+        dialog.account_toggle.click()
+        self.assertFalse(dialog.account_details.isHidden())
+        self.assertEqual(dialog._collect().to_config(), dialog._saved_config)
+        dialog.key_edit.setText("ak_changed")
+        dialog.show_key.setChecked(True)
+        dialog.custom_url_check.setChecked(True)
+        dialog.url_edit.setText("http://localhost:5000")
+        dialog.account_toggle.click()
+        self.assertTrue(dialog.account_details.isHidden())
+        self.assertEqual(dialog.account_summary.text(), "Custom server")
+        self.assertEqual(dialog._collect().api_key, "ak_changed")
+        self.assertEqual(dialog._collect().api_base, "http://localhost:5000")
+        dialog.account_toggle.click()
+        self.assertFalse(dialog.show_key.isChecked())
+        self.assertEqual(dialog.key_edit.echoMode(), settings_ui_module._ECHO_PASSWORD)
+        self.assertFalse(dialog.url_edit.isHidden())
+
     def test_omits_backup_button_when_callback_not_provided(self):
         dialog = self._make_dialog(on_backup=None)
         self.addCleanup(dialog.close)
@@ -76,7 +120,7 @@ class SettingsDialogBackupTests(unittest.TestCase):
         self.assertFalse(dialog.full_button.isEnabled())
 
         # Clean cancel closes without prompting.
-        with patch.object(ui_module.QMessageBox, "question") as ask:
+        with patch.object(settings_ui_module.QMessageBox, "question") as ask:
             dialog.reject()
         ask.assert_not_called()
 
@@ -87,7 +131,7 @@ class SettingsDialogBackupTests(unittest.TestCase):
         self.addCleanup(dialog2.force_close)
         self.assertTrue(dialog2.sync_button.isEnabled())
         dialog2.key_edit.setText("ak_changed")
-        with patch.object(ui_module.QMessageBox, "question", return_value=0) as ask:
+        with patch.object(settings_ui_module.QMessageBox, "question", return_value=0) as ask:
             dialog2.reject()
         ask.assert_called_once()
 
@@ -95,7 +139,7 @@ class SettingsDialogBackupTests(unittest.TestCase):
         calls = []
         dialog = self._make_dialog(on_backup=lambda *args: calls.append(args))
         self.addCleanup(dialog.close)
-        with patch.object(ui_module.QFileDialog, "getSaveFileName") as picker:
+        with patch.object(settings_ui_module.QFileDialog, "getSaveFileName") as picker:
             dialog.backup_button.click()
         picker.assert_not_called()
         self.assertEqual(calls, [])
@@ -108,11 +152,12 @@ class SettingsDialogBackupTests(unittest.TestCase):
             on_backup=lambda *args: calls.append(args),
         )
         self.addCleanup(dialog.close)
-        with patch.object(ui_module.QFileDialog, "getSaveFileName") as picker:
+        with patch.object(settings_ui_module.QFileDialog, "getSaveFileName") as picker:
             dialog.backup_button.click()
         picker.assert_not_called()
         self.assertEqual(calls, [])
         self.assertIn("https://", dialog.backup_label.text())
+        self.assertFalse(dialog.account_details.isHidden())
 
     def test_cancel_file_dialog_does_not_download(self):
         calls = []
@@ -121,7 +166,7 @@ class SettingsDialogBackupTests(unittest.TestCase):
             on_backup=lambda *args: calls.append(args),
         )
         self.addCleanup(dialog.close)
-        with patch.object(ui_module.QFileDialog, "getSaveFileName", return_value=("", "")):
+        with patch.object(settings_ui_module.QFileDialog, "getSaveFileName", return_value=("", "")):
             dialog.backup_button.click()
         self.assertEqual(calls, [])
         self.assertTrue(dialog.backup_button.isEnabled())
@@ -134,11 +179,15 @@ class SettingsDialogBackupTests(unittest.TestCase):
             on_backup=lambda api_base, api_key, path, done: calls.append((api_base, api_key, path, done)),
         )
         self.addCleanup(dialog.close)
+        dialog.account_toggle.click()
         dialog.key_edit.setText("  ak_new  ")
         dialog.custom_url_check.setChecked(True)
         dialog.url_edit.setText("http://localhost:5000")
+        dialog.account_toggle.click()
+        self.assertTrue(dialog.account_details.isHidden())
+        self.assertFalse(dialog.backup_button.isHidden())
 
-        with patch.object(ui_module.QFileDialog, "getSaveFileName", return_value=("/tmp/jiten-backup.json", "JSON (*.json)")):
+        with patch.object(settings_ui_module.QFileDialog, "getSaveFileName", return_value=("/tmp/jiten-backup.json", "JSON (*.json)")):
             dialog.backup_button.click()
 
         self.assertEqual(len(calls), 1)
@@ -149,6 +198,8 @@ class SettingsDialogBackupTests(unittest.TestCase):
 
         done(True, "Saved (12 KB) to /tmp/jiten-backup.json")
         self.assertTrue(dialog.backup_button.isEnabled())
+        self.assertFalse(dialog.backup_label.isHidden())
+        self.assertTrue(dialog.account_details.isHidden())
         self.assertEqual(dialog.backup_label.text(), "Saved (12 KB) to /tmp/jiten-backup.json")
 
     def test_callback_after_dialog_closed_does_not_raise(self):
@@ -157,7 +208,7 @@ class SettingsDialogBackupTests(unittest.TestCase):
             settings=Settings(api_key="ak_test"),
             on_backup=lambda *args: calls.append(args),
         )
-        with patch.object(ui_module.QFileDialog, "getSaveFileName", return_value=("/tmp/jiten-backup.json", "")):
+        with patch.object(settings_ui_module.QFileDialog, "getSaveFileName", return_value=("/tmp/jiten-backup.json", "")):
             dialog.backup_button.click()
         done = calls[0][3]
         dialog.close()
@@ -166,16 +217,38 @@ class SettingsDialogBackupTests(unittest.TestCase):
 
     def test_save_warns_when_missing_decks_or_missing_api_key(self):
         saved = []
+        # When Sync is the only enabled module, saving with a key and no decks warns.
+        from jiten_suite.settings import DeckToolsSettings
+
         d_no_decks = self._make_dialog(
-            settings=Settings(api_key="ak_test", decks=[]),
+            settings=Settings(
+                api_key="ak_test",
+                decks=[],
+                coverage=CoverageSettings(enabled=False),
+                importer=ImporterSettings(enabled=False),
+                card_info=CardInfoSettings(enabled=False),
+                deck_tools=DeckToolsSettings(enabled=False),
+            ),
             on_save=lambda s: saved.append(s),
         )
         self.addCleanup(d_no_decks.close)
-        with patch.object(ui_module.QMessageBox, "question", return_value=ui_module.QMessageBox.StandardButton.No) as q:
+        with patch.object(settings_ui_module.QMessageBox, "question", return_value=settings_ui_module.QMessageBox.StandardButton.No) as q:
             d_no_decks._save_clicked()
         q.assert_called_once()
         self.assertIn("decks", q.call_args[0][2])
         self.assertEqual(saved, [])
+
+        # When Coverage is also enabled, saving an API key without Sync decks succeeds without warning.
+        d_cov_on = self._make_dialog(
+            settings=Settings(api_key="ak_test", decks=[]),
+            on_save=lambda s: saved.append(s),
+        )
+        self.addCleanup(d_cov_on.close)
+        with patch.object(settings_ui_module.QMessageBox, "question") as q:
+            d_cov_on._save_clicked()
+        q.assert_not_called()
+        self.assertEqual(len(saved), 1)
+        saved.clear()
 
         deck = DeckSync(deck_id=10, deck_name="Mining", note_types={
             100: NoteTypeMapping(100, "Vocab", "Word", "", 0, "Card 1"),
@@ -185,15 +258,190 @@ class SettingsDialogBackupTests(unittest.TestCase):
             on_save=lambda s: saved.append(s),
         )
         self.addCleanup(d_no_key.close)
-        with patch.object(ui_module.QMessageBox, "question", return_value=ui_module.QMessageBox.StandardButton.No) as q:
+        with patch.object(settings_ui_module.QMessageBox, "question", return_value=settings_ui_module.QMessageBox.StandardButton.No) as q:
             d_no_key._save_clicked()
         q.assert_called_once()
         self.assertIn("API key", q.call_args[0][2])
         self.assertEqual(saved, [])
 
-        with patch.object(ui_module.QMessageBox, "question", return_value=ui_module._MSG_YES):
+        with patch.object(settings_ui_module.QMessageBox, "question", return_value=settings_ui_module._MSG_YES):
             d_no_key._save_clicked()
         self.assertEqual(len(saved), 1)
+
+    def test_module_toggles_and_welcome_dialog(self):
+        # Module toggles in SettingsDialog
+        dialog = self._make_dialog(settings=Settings(api_key="ak_test"))
+        self.addCleanup(dialog.force_close)
+        self.assertTrue(dialog.sync_enabled_check.isChecked())
+        self.assertTrue(dialog.cov_enabled_check.isChecked())
+        self.assertTrue(dialog.imp_enabled_check.isChecked())
+        self.assertTrue(dialog.ci_enabled_check.isChecked())
+
+        dialog.sync_enabled_check.setChecked(False)
+        self.assertFalse(dialog.sync_body.isEnabled())
+        self.assertFalse(dialog.imp_add_sync_check.isEnabled())
+        dialog.cov_enabled_check.setChecked(False)
+        self.assertFalse(dialog.cov_body.isEnabled())
+        dialog.imp_toolbar_check.setChecked(False)
+        dialog.imp_enabled_check.setChecked(False)
+        self.assertFalse(dialog.imp_body.isEnabled())
+        dialog.ci_enabled_check.setChecked(False)
+        self.assertFalse(dialog.ci_body.isEnabled())
+
+        collected = dialog._collect()
+        self.assertTrue(collected.setup_done)
+        self.assertFalse(collected.sync_enabled)
+        self.assertFalse(collected.coverage.enabled)
+        self.assertFalse(collected.importer.enabled)
+        self.assertFalse(collected.importer.show_toolbar_button)
+        self.assertFalse(collected.card_info.enabled)
+
+        # WelcomeDialog for new user vs upgraded v1 Sync user
+        calls = []
+        w_new = WelcomeDialog(None, Settings(), lambda *args: calls.append(args))
+        self.addCleanup(w_new.force_close)
+        self.assertIn("Welcome", w_new.windowTitle())
+        self.assertTrue(w_new.sync_check.isChecked())
+        self.assertTrue(w_new.coverage_check.isChecked())
+        self.assertTrue(w_new.importer_check.isChecked())
+        self.assertTrue(w_new.card_info_check.isChecked())
+        self.assertTrue(w_new.deck_tools_check.isChecked())
+        w_new.importer_check.setChecked(False)
+        w_new.primary_button.click()
+        self.assertEqual(calls, [(True, True, False, True, True, True)])
+
+        calls.clear()
+        upgraded = Settings(api_key="ak_v1", decks=[DeckSync(deck_id=1, deck_name="Core")])
+        self.assertTrue(upgraded.is_upgraded_sync_profile)
+        w_up = WelcomeDialog(None, upgraded, lambda *args: calls.append(args))
+        self.addCleanup(w_up.force_close)
+        self.assertIn("Jiten Sync is now Jiten Suite", w_up.windowTitle())
+        w_up.coverage_check.setChecked(False)
+        w_up.card_info_check.setChecked(False)
+        w_up.deck_tools_check.setChecked(False)
+        w_up.primary_button.click()
+        self.assertEqual(calls, [(True, False, True, False, False, False)])
+
+    def test_welcome_actions_stay_visible_with_large_text_on_short_screens(self):
+        from aqt.qt import QScrollArea
+
+        original = self._app.font()
+        large = self._app.font()
+        large.setPointSize(15)
+        self._app.setFont(large)
+        self.addCleanup(self._app.setFont, original)
+        welcome = WelcomeDialog(None, Settings(), lambda *args: None)
+        self.addCleanup(welcome.force_close)
+        welcome.resize(560, 480)
+        welcome.show()
+        self._app.processEvents()
+        self.assertLessEqual(welcome.height(), 480)
+        scroll = welcome.findChild(QScrollArea)
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        for action in (welcome.secondary_button, welcome.primary_button):
+            self.assertTrue(welcome.rect().contains(action.geometry()))
+            self.assertFalse(scroll.isAncestorOf(action))
+
+    def test_sync_external_state_and_reload_decks_do_not_crash(self):
+        from jiten_suite.settings import DownloadPreferences
+
+        saved = []
+        holder: list[SettingsDialog] = []
+
+        def on_save(s: Settings) -> None:
+            saved.append(s)
+            holder[0].sync_external_state(s)
+
+        dialog = self._make_dialog(
+            settings=Settings(
+                api_key="ak_test",
+                importer=ImporterSettings(download_prefs=DownloadPreferences(mode="occurrences", occurrence_threshold=5)),
+            ),
+            on_save=on_save,
+        )
+        holder.append(dialog)
+        self.addCleanup(dialog.force_close)
+
+        # Clicking Save invokes on_save -> sync_external_state cleanly.
+        dialog._save_clicked()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(dialog.settings.importer.download_prefs.occurrence_threshold, 5)
+
+        # External deck reload while Settings is open also succeeds cleanly.
+        new_deck = DeckSync(
+            deck_id=42,
+            deck_name="Imported",
+            note_types={1: NoteTypeMapping(1, "Lapis", "Expression", "ExpressionReading", 0, "Mining")},
+        )
+        dialog.reload_decks([new_deck])
+        self.assertEqual(dialog.deck_list.count(), 1)
+        self.assertEqual(dialog._saved_config["decks"][0]["deck_id"], 42)
+
+    def test_importer_dialog_initializes_and_respects_sync_toggle(self):
+        from jiten_suite.client import DeckPage, MediaDeck
+        from jiten_suite.importer.ui import ImporterDialog
+
+        def fake_fetch(_query, done):
+            done(DeckPage(decks=[], total_items=0, page_size=20, offset=0), None)
+
+        dlg = ImporterDialog(
+            parent=None,
+            settings=Settings(api_key="", sync_enabled=True),
+            on_open_settings=lambda: None,
+            on_fetch_decks=fake_fetch,
+            on_fetch_detail=lambda _id, _off, done: done(None, None),
+            on_count=lambda _id, _p, done: done(0, None),
+            on_get_cached_count=lambda _id, _p: None,
+            on_get_cached_detail=lambda _id: None,
+            on_load_cover=lambda _c, done: done(None),
+            on_import=lambda *args: None,
+            on_save_prefs=lambda _o: None,
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertFalse(dlg.add_sync_check.isHidden())
+        self.assertFalse(dlg._source_buttons["ongoing"].isEnabled())
+
+        dlg.update_settings(Settings(api_key="ak_test", sync_enabled=False))
+        self.assertTrue(dlg.add_sync_check.isHidden())
+        self.assertTrue(dlg._source_buttons["ongoing"].isEnabled())
+
+        for did in (500, 501):
+            deck = MediaDeck(deck_id=did, media_type=1, original_title="Show", unique_word_count=100)
+            dlg._populate_deck_list(DeckPage(decks=[deck], total_items=1, page_size=20, offset=0))
+            self.assertEqual(dlg._selected_target.deck_id, did)
+        dlg._populate_deck_list(DeckPage(decks=[], total_items=0, page_size=20, offset=0))
+        self.assertIsNone(dlg._selected_target)
+        self.assertFalse(dlg.import_btn.isEnabled())
+
+    def test_importer_dialog_ignores_saved_prefs_when_remember_is_off(self):
+        from jiten_suite.client import ORDER_DECK_FREQ, ORDER_RANDOM
+        from jiten_suite.importer.ui import ImporterDialog
+        from jiten_suite.settings import DownloadPreferences, ImporterSettings
+
+        settings = Settings(
+            api_key="ak_test",
+            setup_done=True,
+            importer=ImporterSettings(
+                remember_download_options=False,
+                download_prefs=DownloadPreferences(exclude_kana=True, order=ORDER_RANDOM),
+            ),
+        )
+        dlg = ImporterDialog(
+            None,
+            settings=settings,
+            on_open_settings=lambda: None,
+            on_fetch_decks=lambda _q, _d: None,
+            on_fetch_detail=lambda _did, _d: None,
+            on_count=lambda *_a, **_k: None,
+            on_get_cached_count=lambda *_a, **_k: None,
+            on_get_cached_detail=lambda _did: None,
+            on_load_cover=lambda _u, _cb: None,
+            on_import=lambda *_a, **_k: None,
+            on_save_prefs=lambda _o: None,
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertFalse(dlg.exclude_kana_check.isChecked())
+        self.assertEqual(dlg.order_combo.currentData(), ORDER_DECK_FREQ)
 
 
 class _DeckEntry:
@@ -340,6 +588,1012 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             self.addCleanup(d_parent.close)
             self.assertFalse(d_parent.overlap_label.isHidden())
             self.assertIn("subdeck", d_parent.overlap_label.text())
+
+    def test_frequency_rank_order_survives_delayed_list_loading(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog, default_rank_tokens
+        from jiten_suite.client import CustomFrequencyList
+
+        lists = [CustomFrequencyList(10, "Anime Core"), CustomFrequencyList(20, "VN Top")]
+        saved = default_rank_tokens()
+        saved.insert(0, "list:20")
+        saved.insert(2, "list:10")
+        for scenario in ("loaded", "pending", "failed", "moved while loading"):
+            with self.subTest(scenario=scenario):
+                callbacks = []
+                dlg = FrequencyRanksDialog(
+                    None, show_overall=True, show_custom_lists=True,
+                    hidden_list_ids=[10], hidden_media_types=[], rank_order=saved,
+                    has_api_key=True, on_fetch_lists=lambda force, done: callbacks.append(done),
+                )
+                self.addCleanup(dlg.close)
+                expected = saved.copy()
+                if scenario == "moved while loading":
+                    dlg.list_widget.setCurrentRow(1)
+                    dlg._move_selected(-1)
+                    expected[1], expected[3] = expected[3], expected[1]
+                if scenario == "failed":
+                    callbacks[0](False, "Offline")
+                elif scenario != "pending":
+                    callbacks[0](True, lists)
+                    self.assertEqual(dlg.list_widget.item(0).text(), "VN Top")
+                    self.assertEqual(dlg.list_widget.item(2).text(), "Anime Core")
+                dlg._accept_changes()
+                self.assertEqual(dlg.result_rank_order, expected)
+                self.assertEqual(dlg.result_hidden_list_ids, [10])
+
+    def test_frequency_ranks_dialog_reorder_hide_and_reset(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog
+        from jiten_suite.client import CustomFrequencyList
+        from jiten_suite.settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES
+
+        lists = [CustomFrequencyList(10, "Anime Core"), CustomFrequencyList(20, "VN Top")]
+        dlg = FrequencyRanksDialog(
+            None,
+            show_overall=True,
+            show_custom_lists=True,
+            hidden_list_ids=[],
+            hidden_media_types=list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES),
+            rank_order=[],
+            loaded_lists=lists,
+            has_api_key=True,
+        )
+        self.addCleanup(dlg.close)
+
+        # Default order puts custom lists first, then Global, then core 5 media types checked.
+        self.assertEqual(dlg.list_widget.item(2).text(), "Global")
+        # Move "VN Top" (row 1) up to row 0, hide all media types, and uncheck overall (row 2).
+        dlg.list_widget.setCurrentRow(1)
+        dlg._move_selected(-1)
+        dlg._hide_media()
+        dlg.list_widget.item(2).setCheckState(ui_module._enum(ui_module.Qt, "CheckState", "Unchecked"))
+        dlg._accept_changes()
+
+        self.assertFalse(dlg.result_show_overall)
+        self.assertEqual(dlg.result_rank_order[:3], ["list:20", "list:10", "overall"])
+        self.assertEqual(len(dlg.result_hidden_media_types), 11)
+
+        # Reset defaults clears custom order and restores core 5 media types enabled.
+        dlg._reset_defaults()
+        dlg._accept_changes()
+        self.assertTrue(dlg.result_show_overall)
+        self.assertEqual(dlg.result_rank_order, [])
+        self.assertEqual(dlg.result_hidden_list_ids, [])
+        self.assertEqual(dlg.result_hidden_media_types, list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES))
+
+    def test_frequency_ranks_dialog_hides_jiten_plus_error_on_auto_load(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog
+        from jiten_suite.settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES
+
+        calls: list[bool] = []
+
+        def fake_fetch(force: bool, done):
+            calls.append(force)
+            done(False, "Saved custom frequency lists require Jiten+.")
+
+        dlg = FrequencyRanksDialog(
+            None,
+            show_overall=True,
+            show_custom_lists=True,
+            hidden_list_ids=[],
+            hidden_media_types=list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES),
+            rank_order=[],
+            loaded_lists=None,
+            has_api_key=True,
+            on_fetch_lists=fake_fetch,
+        )
+        self.addCleanup(dlg.close)
+
+        # Auto-load stays quiet on Jiten+ 403 so non-Jiten+ users aren't nagged.
+        self.assertEqual(calls, [False])
+        self.assertEqual(dlg.status_label.text(), "")
+        self.assertTrue(dlg.status_label.isHidden())
+
+        # Clicking Refresh lists explicitly explains why custom lists didn't load.
+        dlg.refresh_btn.click()
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(dlg.status_label.text(), "Saved custom frequency lists require Jiten+.")
+        self.assertFalse(dlg.status_label.isHidden())
+
+    def test_frequency_ranks_dialog_preserves_drag_reorder_without_rows_moved(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog
+        from jiten_suite.card_info.render import render_card_info_inner
+        from jiten_suite.client import FrequencyRankEntry, WordFrequencyRanks
+        from jiten_suite.settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES
+
+        dlg = FrequencyRanksDialog(
+            None,
+            show_overall=True,
+            show_custom_lists=False,
+            hidden_list_ids=[],
+            hidden_media_types=list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES),
+            rank_order=[],
+            loaded_lists=[],
+            has_api_key=False,
+        )
+        self.addCleanup(dlg.close)
+
+        # Simulate Qt InternalMove drag-and-drop (which moves items without emitting rowsMoved):
+        # Move Web novel (media:8) right after Visual novel (row 4), check it, and uncheck Manga/Video game.
+        wn_row = next(
+            i for i in range(dlg.list_widget.count()) if dlg.list_widget.item(i).data(ui_module._enum(ui_module.Qt, "ItemDataRole", "UserRole")) == "media:8"
+        )
+        wn_item = dlg.list_widget.takeItem(wn_row)
+        wn_item.setCheckState(ui_module._enum(ui_module.Qt, "CheckState", "Checked"))
+        dlg.list_widget.insertItem(4, wn_item)
+        for i in range(dlg.list_widget.count()):
+            item = dlg.list_widget.item(i)
+            tok = item.data(ui_module._enum(ui_module.Qt, "ItemDataRole", "UserRole"))
+            if tok in ("media:9", "media:6"):
+                item.setCheckState(ui_module._enum(ui_module.Qt, "CheckState", "Unchecked"))
+        dlg._accept_changes()
+
+        self.assertEqual(dlg.result_rank_order[:5], ["overall", "media:1", "media:4", "media:7", "media:8"])
+
+        ranks = WordFrequencyRanks(
+            global_rank=FrequencyRankEntry(rank=500, amount=100, percentage=10.0),
+            by_type={
+                1: FrequencyRankEntry(rank=800, amount=10),   # Anime
+                4: FrequencyRankEntry(rank=400, amount=10),   # Novel
+                7: FrequencyRankEntry(rank=900, amount=10),   # VN
+                8: FrequencyRankEntry(rank=100, amount=10),   # WN (lowest rank, should still be last)
+            },
+        )
+        html = render_card_info_inner(
+            "n1",
+            expanded=True,
+            ranks=ranks,
+            show_overall_rank=dlg.result_show_overall,
+            show_custom_lists=False,
+            hidden_media_types=dlg.result_hidden_media_types,
+            rank_order=dlg.result_rank_order,
+            show_sentences=False,
+        )
+        positions = [html.index(s) for s in ("Global #500", "Anime #800", "Novel #400", "VN #900", "Web Novel #100")]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_update_all_decks_dialog_keeps_distinct_anki_decks_for_same_jiten_deck(self):
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.update_ui import UpdateAllDecksDialog
+        from jiten_suite.importer.updater import DeckUpdatePlan, IncomingNote
+
+        link_a = ImportedDeckLink(anki_deck_id=101, anki_deck_name="Yotsuba Full", jiten_deck_id=42)
+        link_b = ImportedDeckLink(anki_deck_id=202, anki_deck_name="Yotsuba Top 500", jiten_deck_id=42)
+        def _note(word: str, reading: str, wid: int) -> IncomingNote:
+            return IncomingNote(
+                model_name="Lapis",
+                field_names=["Expression"],
+                fields={"Expression": word},
+                tags=[],
+                word=word,
+                reading=reading,
+                id_key=f"id:{wid}:0",
+            )
+
+        plan_a = DeckUpdatePlan(
+            anki_deck_id=101,
+            anki_deck_name="Yotsuba Full",
+            jiten_deck_id=42,
+            to_add=[_note("猫", "ねこ", 1)],
+        )
+        plan_b = DeckUpdatePlan(
+            anki_deck_id=202,
+            anki_deck_name="Yotsuba Top 500",
+            jiten_deck_id=42,
+            to_add=[_note("犬", "いぬ", 2), _note("鳥", "とり", 3)],
+        )
+
+        callbacks = []
+
+        def fake_check_all(_on_progress, on_done):
+            callbacks.append(on_done)
+
+        dlg = UpdateAllDecksDialog(
+            None,
+            deck_count=2,
+            default_remove_unstudied=True,
+            on_check_all=fake_check_all,
+            on_apply_all=lambda _sel, _rem, _done: None,
+            on_skip_all=lambda: None,
+            on_set_remove_pref=lambda _v: None,
+        )
+        self.addCleanup(dlg.close)
+
+        # Skip all stays disabled while checking.
+        self.assertFalse(dlg.skip_all_btn.isEnabled())
+
+        callbacks[0]([(link_a, plan_a, None), (link_b, plan_b, None)])
+        self.assertTrue(dlg.skip_all_btn.isEnabled())
+        selected = dlg._selected_entries()
+        self.assertEqual([link.anki_deck_id for link, _ in selected], [101, 202])
+        self.assertEqual(sum(len(p.to_add) for _, p in selected), 3)
+
+    def test_settings_account_toggle_label_and_filter_menu_reset(self):
+        from jiten_suite.settings import Settings
+        from jiten_suite.settings_ui import SettingsDialog
+
+        col = _DummyCol()
+        dlg = SettingsDialog(
+            parent=None,
+            col=col,
+            settings=Settings(api_key="test-key-123"),
+            get_status=lambda: {},
+            on_save=lambda _s: None,
+            on_test=lambda _b, _k, _d: None,
+            on_sync=lambda _f: None,
+        )
+        self.addCleanup(dlg.force_close)
+
+        # Collapsed account header uses clear API key wording.
+        self.assertTrue(dlg.account_details.isHidden())
+        self.assertEqual(dlg.account_toggle.text(), "Edit API key")
+        dlg.account_toggle.click()
+        self.assertFalse(dlg.account_details.isHidden())
+        self.assertEqual(dlg.account_toggle.text(), "Hide")
+
+        # Checking every individual media filter cleanly collapses to "All media" only.
+        for act in dlg._ci_media_actions.values():
+            act.setChecked(True)
+        dlg._on_ci_media_toggled()
+        self.assertTrue(dlg._ci_media_all_action.isChecked())
+        self.assertFalse(any(act.isChecked() for act in dlg._ci_media_actions.values()))
+        self.assertEqual(dlg.ci_media_btn.text(), "All media")
+
+    def test_settings_live_preview_emits_on_visual_changes_and_clears_on_close(self):
+        from jiten_suite.settings import Settings
+        from jiten_suite.settings_ui import SettingsDialog
+
+        previews: list[Settings | None] = []
+        saved: list[Settings] = []
+        dlg = SettingsDialog(
+            parent=None,
+            col=_DummyCol(),
+            settings=Settings(api_key="test-key-123"),
+            get_status=lambda: {},
+            on_save=lambda s: saved.append(s),
+            on_test=lambda _b, _k, _d: None,
+            on_sync=lambda _f: None,
+            on_preview=lambda s: previews.append(s),
+        )
+        self.addCleanup(dlg.force_close)
+
+        # Loading the dialog must not emit a premature preview.
+        self.assertEqual(previews, [])
+
+        # Non-visual edits (API key, auto-sync) should not trigger live preview.
+        dlg.auto_check.setChecked(not dlg.auto_check.isChecked())
+        self.assertEqual(previews, [])
+
+        # Visual display edits trigger live preview without saving.
+        dlg.cov_thumbs_check.setChecked(False)
+        self.assertEqual(len(previews), 1)
+        self.assertFalse(previews[-1].coverage.show_thumbnails)
+        self.assertEqual(saved, [])
+
+        dlg.ci_furigana_check.setChecked(False)
+        self.assertEqual(len(previews), 2)
+        self.assertFalse(previews[-1].card_info.show_furigana)
+
+        # Closing/canceling clears live preview back to saved settings.
+        dlg.force_close()
+        self.assertIsNone(previews[-1])
+        self.assertEqual(saved, [])
+
+    def test_reorder_dialog_auto_loads_custom_lists_and_stays_quiet_on_error(self):
+        from jiten_suite.client import CustomFrequencyList
+        from jiten_suite.deck_tools.ui import ReorderFrequencyDialog
+
+        # With saved custom lists: automatically populated without a manual button.
+        dlg = ReorderFrequencyDialog(
+            None,
+            decks=[(1, "Yotsuba&!")],
+            has_api_key=True,
+            on_fetch_custom_lists=lambda done: done(True, [CustomFrequencyList(7, "My Anime Core")]),
+            on_preview=lambda *a: None,
+            on_apply=lambda *a: None,
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertFalse(hasattr(dlg, "load_lists_btn"))
+        self.assertGreaterEqual(dlg.source_combo.findData("custom:7"), 0)
+        self.assertEqual(dlg.source_combo.currentData(), "global")
+
+        # On 403 (non-Jiten+): stays silent and leaves status label clean.
+        dlg2 = ReorderFrequencyDialog(
+            None,
+            decks=[(1, "Yotsuba&!")],
+            has_api_key=True,
+            on_fetch_custom_lists=lambda done: done(False, "Custom frequency lists require Jiten+."),
+            on_preview=lambda *a: None,
+            on_apply=lambda *a: None,
+        )
+        self.addCleanup(dlg2.force_close)
+        self.assertIn("Click Preview order", dlg2.status_label.text())
+
+    def test_importer_title_elides_and_recovers_on_resize_and_language_change(self):
+        from jiten_suite.client import MediaDeck
+        from jiten_suite.importer.ui import _DeckRowWidget
+
+        title = "Love Live! Nijigasaki Gakuen School Idol Club Season 2"
+        deck = MediaDeck(deck_id=10, media_type=1, original_title=title, english_title="Short")
+        row = _DeckRowWidget(deck, title_language="original", show_coverage=True)
+        self.addCleanup(row.close)
+        row.resize(290, 74)
+        row.show()
+        self._app.processEvents()
+        label = row.title_label
+        self.assertTrue(label.text().endswith("…"))
+        self.assertEqual(label.toolTip(), title)
+
+        before = label.width()
+        row.set_in_anki(True)
+        self._app.processEvents()
+        self.assertLess(label.width(), before)
+        self.assertTrue(label.text().endswith("…"))
+        self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.width())
+
+        row.set_title_language("english")
+        self.assertEqual(label.text(), "Short")
+        self.assertEqual(label.toolTip(), "")
+        row.set_title_language("original")
+        row.resize(label.fontMetrics().horizontalAdvance(title) + 240, 74)
+        self._app.processEvents()
+        self.assertEqual(label.text(), title)
+        self.assertEqual(label.toolTip(), "")
+
+    def test_importer_dialog_live_previews_and_reverts_title_language(self):
+        from jiten_suite.client import DeckPage, MediaDeck
+        from jiten_suite.importer.ui import ImporterDialog
+        from jiten_suite.settings import Settings
+
+        deck = MediaDeck(
+            deck_id=10,
+            media_type=9,
+            original_title="よつばと！",
+            romaji_title="Yotsubato!",
+            english_title="Yotsuba&!",
+            unique_word_count=500,
+        )
+        page = DeckPage(decks=[deck], total_items=1, page_size=20, offset=0)
+        dlg = ImporterDialog(
+            None,
+            Settings(api_key="test-key", title_language="original"),
+            on_open_settings=lambda: None,
+            on_fetch_decks=lambda _q, done: done(page, None),
+            on_fetch_detail=lambda *_a: None,
+            on_count=lambda *_a: None,
+            on_get_cached_count=lambda *_a: None,
+            on_get_cached_detail=lambda *_a: None,
+            on_load_cover=lambda *_a: None,
+            on_import=lambda *_a: None,
+            on_save_prefs=lambda *_a: None,
+        )
+        self.addCleanup(dlg.close)
+
+        self.assertEqual(dlg._row_widgets[10].title_label.text(), "よつばと！")
+        self.assertEqual(dlg.detail_title.text(), "よつばと！")
+
+        dlg.set_preview_title_language("english")
+        self.assertEqual(dlg._row_widgets[10].title_label.text(), "Yotsuba&!")
+        self.assertEqual(dlg.detail_title.text(), "Yotsuba&!")
+        self.assertIn("Yotsuba&!", dlg.dest_preview_label.text())
+
+        dlg.set_preview_title_language(None)
+        self.assertEqual(dlg._row_widgets[10].title_label.text(), "よつばと！")
+        self.assertEqual(dlg.detail_title.text(), "よつばと！")
+
+    def test_frequency_ranks_dialog_emits_live_preview_on_edits(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog
+        from jiten_suite.settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES
+
+        events: list[tuple[bool, list[int], list[int], list[str]]] = []
+        dlg = FrequencyRanksDialog(
+            None,
+            show_overall=True,
+            show_custom_lists=False,
+            hidden_list_ids=[],
+            hidden_media_types=list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES),
+            rank_order=[],
+            loaded_lists=[],
+            has_api_key=False,
+            on_preview=lambda so, hl, hm, ro: events.append((so, hl, hm, ro)),
+        )
+        self.addCleanup(dlg.close)
+
+        self.assertEqual(events, [])
+        # Unchecking Global emits live preview immediately.
+        dlg.list_widget.item(0).setCheckState(ui_module._enum(ui_module.Qt, "CheckState", "Unchecked"))
+        self.assertEqual(len(events), 1)
+        self.assertFalse(events[-1][0])
+
+        # Moving Anime up to row 0 emits updated order.
+        dlg.list_widget.setCurrentRow(1)
+        dlg._move_selected(-1)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[-1][3][:2], ["media:1", "overall"])
+
+        # Hide media emits a single consolidated preview (all 11 media hidden).
+        dlg._hide_media()
+        self.assertEqual(len(events), 3)
+        self.assertEqual(len(events[-1][2]), 11)
+
+        # Reset defaults emits clean defaults.
+        dlg._reset_defaults()
+        self.assertEqual(len(events), 4)
+        self.assertTrue(events[-1][0])
+        self.assertEqual(events[-1][3], [])
+
+    def test_suspend_known_dialog_constructs_cleanly(self):
+        from jiten_suite.deck_tools.ui import SuspendKnownDialog
+        from jiten_suite.settings import DeckToolsSettings
+
+        dlg = SuspendKnownDialog(
+            None,
+            decks=[(1, "Yotsuba&!")],
+            defaults=DeckToolsSettings(),
+            on_scan=lambda *a: None,
+            on_apply=lambda *a: None,
+            get_batches=lambda: [],
+            on_revert=lambda *a: None,
+            get_tagged_counts=lambda: (0, 0),
+            on_unsuspend_all=lambda: None,
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertEqual(dlg.deck_combo.currentData(), 1)
+
+    def test_all_dialogs_construct_and_close_cleanly(self):
+        from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog
+        from jiten_suite.deck_tools.ui import ReorderFrequencyDialog, SuspendKnownDialog
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.ui import ImporterDialog, _LinkDeckDialog
+        from jiten_suite.importer.update_ui import DeckUpdateDialog, UpdateAllDecksDialog
+        from jiten_suite.settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES, DeckToolsSettings, Settings
+        from jiten_suite.settings_ui import SettingsDialog
+        from jiten_suite.setup_ui import WelcomeDialog
+        from jiten_suite.sync.preview import Preview
+        from jiten_suite.sync.ui import PreviewDialog
+
+        settings = Settings(api_key="test-key")
+        link = ImportedDeckLink(anki_deck_id=1, anki_deck_name="Yotsuba&!", jiten_deck_id=42)
+        dialogs = [
+            WelcomeDialog(None, settings, lambda *a: None),
+            SettingsDialog(
+                parent=None, col=_DummyCol(), settings=settings,
+                get_status=lambda: {}, on_save=lambda _s: None,
+                on_test=lambda *a: None, on_sync=lambda _f: None,
+                on_backup=lambda *a: None, on_open_suspend_known=lambda: None,
+                on_open_reorder_freq=lambda: None, on_revert_last_suspend=lambda: "",
+                on_unsuspend_all_jiten=lambda: "",
+                get_suspend_status=lambda: ("2 cards suspended by Jiten Deck Tools.", True, True),
+            ),
+            PreviewDialog(None, Preview(cards_to_send=3, new_on_jiten=3), lambda *a: None),
+            ImporterDialog(
+                None, settings,
+                on_open_settings=lambda: None, on_fetch_decks=lambda *a: None,
+                on_fetch_detail=lambda *a: None, on_count=lambda *a: None,
+                on_get_cached_count=lambda *a: None, on_get_cached_detail=lambda *a: None,
+                on_load_cover=lambda *a: None, on_import=lambda *a: None,
+                on_save_prefs=lambda *a: None,
+            ),
+            _LinkDeckDialog(None, "Yotsuba&!", [(1, "Yotsuba&!")], current_link_name=""),
+            DeckUpdateDialog(
+                None, link=link, jiten_title="Yotsuba&!", change_label="New words",
+                has_update_badge=True, authenticated=True, download_prefs=settings.importer.download_prefs,
+                default_remove_unstudied=True, on_check=lambda *a: None, on_apply=lambda *a: None,
+                on_skip=lambda: None, on_unlink=lambda: (True, ""),
+                on_set_ignore=lambda *a: None, on_set_remove_pref=lambda *a: None,
+            ),
+            UpdateAllDecksDialog(
+                None, deck_count=2, default_remove_unstudied=True,
+                on_check_all=lambda *a: None, on_apply_all=lambda *a: None,
+                on_skip_all=lambda: None, on_set_remove_pref=lambda *a: None,
+            ),
+            FrequencyRanksDialog(
+                None, show_overall=True, show_custom_lists=True,
+                hidden_list_ids=[], hidden_media_types=list(DEFAULT_HIDDEN_RANK_MEDIA_TYPES),
+                rank_order=[], loaded_lists=[], has_api_key=True,
+            ),
+            SuspendKnownDialog(
+                None, decks=[(1, "Yotsuba&!")], defaults=DeckToolsSettings(),
+                on_scan=lambda *a: None, on_apply=lambda *a: None,
+                get_batches=lambda: [], on_revert=lambda *a: None,
+                get_tagged_counts=lambda: (0, 0), on_unsuspend_all=lambda: None,
+            ),
+            ReorderFrequencyDialog(
+                None, decks=[(1, "Yotsuba&!")], has_api_key=True,
+                on_fetch_custom_lists=lambda *a: None, on_preview=lambda *a: None,
+                on_apply=lambda *a: None,
+            ),
+        ]
+        from jiten_suite import __version__
+        self.assertIn(f"v{__version__}", dialogs[1].version_label.text())
+        self.assertEqual(dialogs[1].changelog_button.text(), "Changelog")
+        self.assertEqual(dialogs[1].changelog_button.toolTip(), "https://github.com/nerenar/Jiten-Suite/blob/main/CHANGELOG.md")
+        for dlg in dialogs:
+            if hasattr(dlg, "force_close"):
+                dlg.force_close()
+            else:
+                dlg.close()
+
+    def test_settings_multiselect_menus_stay_open_when_toggling_items(self):
+        from aqt.qt import QMouseEvent, QPointF
+        from jiten_suite.settings import Settings
+        from jiten_suite.settings_ui import SettingsDialog, _enum
+
+        dlg = SettingsDialog(
+            parent=None,
+            col=_DummyCol(),
+            settings=Settings(api_key="test-key"),
+            get_status=lambda: {},
+            on_save=lambda _s: None,
+            on_test=lambda *a: None,
+            on_sync=lambda _f: None,
+        )
+        self.addCleanup(dlg.force_close)
+
+        menu = dlg._ci_media_menu
+        menu.show()
+        self.addCleanup(menu.close)
+        anime_act = dlg._ci_media_actions[1]
+        rect = menu.actionGeometry(anime_act)
+        center = rect.center()
+        ev_type = _enum(QMouseEvent, "Type", "MouseButtonRelease")
+        left_btn = _enum(ui_module.Qt, "MouseButton", "LeftButton")
+        no_mod = _enum(ui_module.Qt, "KeyboardModifier", "NoModifier")
+        ev = QMouseEvent(ev_type, QPointF(center), left_btn, left_btn, no_mod)
+        menu.mouseReleaseEvent(ev)
+
+        self.assertTrue(anime_act.isChecked())
+        self.assertTrue(menu.isVisible())
+        self.assertEqual(dlg.ci_media_btn.text(), "Anime")
+
+    def test_welcome_connect_step_validates_tests_and_completes(self):
+        from jiten_suite.settings import Settings
+
+        completed: list[tuple] = []
+        test_calls: list[tuple[str, str]] = []
+
+        def fake_test(api_base: str, api_key: str, done):
+            test_calls.append((api_base, api_key))
+            if api_key == "ak_good":
+                done(True, "Connected as alice.")
+            else:
+                done(False, "Invalid API key.")
+
+        dlg = WelcomeDialog(
+            None,
+            Settings(),
+            lambda *args: completed.append(args),
+            on_test=fake_test,
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertEqual(dlg._pages.currentIndex(), 0)
+
+        # Clicking "Connect Jiten account…" moves to Step 2 instead of closing.
+        dlg.primary_button.click()
+        self.assertEqual(dlg._pages.currentIndex(), 1)
+        self.assertEqual(completed, [])
+
+        # Empty key shows inline error without calling on_test.
+        dlg.connect_button.click()
+        self.assertEqual(test_calls, [])
+        self.assertIn("API key", dlg.connect_status_label.text())
+
+        # Invalid custom server URL is rejected before calling on_test.
+        dlg.key_edit.setText("ak_good")
+        dlg.custom_url_check.setChecked(True)
+        dlg.url_edit.setText("http://example.com")
+        dlg.connect_button.click()
+        self.assertEqual(test_calls, [])
+        self.assertIn("https", dlg.connect_status_label.text().lower())
+
+        # Back returns to Step 1 and preserves inputs.
+        dlg.back_button.click()
+        self.assertEqual(dlg._pages.currentIndex(), 0)
+        dlg.primary_button.click()
+        self.assertEqual(dlg._pages.currentIndex(), 1)
+
+        # Valid key on default server connects and switches footer to Open Settings / Done.
+        dlg.custom_url_check.setChecked(False)
+        dlg.key_edit.setText("ak_bad")
+        dlg.connect_button.click()
+        self.assertEqual(len(test_calls), 1)
+        self.assertEqual(dlg.result_api_key, "")
+        self.assertFalse(dlg.done_button.isVisible())
+
+        dlg.key_edit.setText("ak_good")
+        dlg.connect_button.click()
+        self.assertEqual(test_calls[-1], ("", "ak_good"))
+        self.assertEqual(dlg.result_api_key, "ak_good")
+        self.assertEqual(dlg.result_api_base, "")
+        self.assertIn("Connected as alice", dlg.connect_status_label.text())
+        self.assertFalse(dlg.done_button.isHidden())
+        self.assertFalse(dlg.connect_settings_button.isHidden())
+        self.assertTrue(dlg.connect_button.isHidden())
+        self.assertFalse(dlg.connect_hint_label.isHidden())
+
+        # Clicking Done completes without opening Settings while keeping result_api_key.
+        dlg.done_button.click()
+        self.assertEqual(completed, [(True, True, True, True, True, False)])
+        self.assertEqual(dlg.result_api_key, "ak_good")
+
+    def test_importer_study_deck_order_and_global_dynamic_options(self):
+        from jiten_suite.client import (
+            DOWNLOAD_TYPE_FULL,
+            DOWNLOAD_TYPE_TOP_DECK_FREQ,
+            ORDER_CHRONOLOGICAL,
+            ORDER_DECK_FREQ,
+            ORDER_IMPORT_ORDER,
+            STUDY_DECK_TYPE_GLOBAL_DYNAMIC,
+            STUDY_DECK_TYPE_SMART,
+            STUDY_DECK_TYPE_STATIC_LIST,
+            MediaDeck,
+        )
+        from jiten_suite.importer.ui import ImporterDialog
+        from jiten_suite.settings import Settings
+
+        dlg = ImporterDialog(
+            None,
+            settings=Settings(api_key="ak_test", setup_done=True),
+            on_open_settings=lambda: None,
+            on_fetch_decks=lambda _q, _d: None,
+            on_fetch_detail=lambda _did, _d: None,
+            on_count=lambda *_a, **_k: None,
+            on_get_cached_count=lambda *_a, **_k: None,
+            on_get_cached_detail=lambda _did: None,
+            on_load_cover=lambda _u, _cb: None,
+            on_import=lambda *_a, **_k: None,
+            on_save_prefs=lambda _o: None,
+            on_get_study_link=lambda sid: object() if sid == 10 else None,
+        )
+        self.addCleanup(dlg.force_close)
+
+        # Global frequency study deck hides strategy/order group and keeps exclusions visible.
+        global_deck = MediaDeck(
+            deck_id=10,
+            media_type=0,
+            original_title="Global 1k-5k",
+            study_deck_id=10,
+            study_deck_type=STUDY_DECK_TYPE_GLOBAL_DYNAMIC,
+            unique_word_count=4000,
+        )
+        self.assertTrue(dlg._is_deck_in_anki(global_deck, set()))
+        self.assertFalse(
+            dlg._is_deck_in_anki(
+                MediaDeck(deck_id=99, media_type=0, original_title="Other", study_deck_id=99, study_deck_type=STUDY_DECK_TYPE_STATIC_LIST),
+                set(),
+            )
+        )
+        dlg._select_root_deck(global_deck)
+        self.assertTrue(dlg._strat_group.isHidden())
+        self.assertFalse(dlg.exclude_kana_check.isHidden())
+
+        # Smart deck shows strategy/order, defaults to Full deck + Smart order (4), omits Chronological.
+        smart_deck = MediaDeck(
+            deck_id=11,
+            media_type=0,
+            original_title="Smart Deck",
+            study_deck_id=11,
+            study_deck_type=STUDY_DECK_TYPE_SMART,
+            unique_word_count=500,
+        )
+        dlg._select_root_deck(smart_deck)
+        self.assertFalse(dlg._strat_group.isHidden())
+        self.assertEqual(dlg.manual_type_combo.currentData(), DOWNLOAD_TYPE_FULL)
+        self.assertEqual(dlg.order_combo.currentData(), ORDER_IMPORT_ORDER)
+        self.assertEqual(dlg.order_combo.currentText(), "Smart order")
+        self.assertEqual(dlg.order_combo.findData(ORDER_CHRONOLOGICAL), -1)
+
+        # Static word list defaults to Full deck + Import order.
+        word_list = MediaDeck(
+            deck_id=12,
+            media_type=0,
+            original_title="My Word List",
+            study_deck_id=12,
+            study_deck_type=STUDY_DECK_TYPE_STATIC_LIST,
+            unique_word_count=200,
+        )
+        dlg._select_root_deck(word_list)
+        self.assertEqual(dlg.manual_type_combo.currentData(), DOWNLOAD_TYPE_FULL)
+        self.assertEqual(dlg.order_combo.currentData(), ORDER_IMPORT_ORDER)
+        self.assertEqual(dlg.order_combo.currentText(), "Import order")
+
+        # Switching back to a normal media deck restores Top deck frequency, Deck frequency, and Chronological.
+        media_deck = MediaDeck(deck_id=50, media_type=1, original_title="Yotsuba", unique_word_count=1000)
+        dlg._select_root_deck(media_deck)
+        self.assertEqual(dlg.manual_type_combo.currentData(), DOWNLOAD_TYPE_TOP_DECK_FREQ)
+        self.assertEqual(dlg.order_combo.currentData(), ORDER_DECK_FREQ)
+        self.assertGreaterEqual(dlg.order_combo.findData(ORDER_CHRONOLOGICAL), 0)
+
+    def test_settings_action_buttons_do_not_silently_save_and_welcome_back_clears_key(self):
+        saved_calls = []
+        refreshed = []
+        dlg = SettingsDialog(
+            parent=None,
+            col=_DummyCol(),
+            settings=Settings(api_key="ak_test", setup_done=True),
+            on_save=lambda s: saved_calls.append(s),
+            on_sync=lambda _f: None,
+            on_test=lambda _u, _k, _d: None,
+            get_status=lambda: {},
+            on_refresh_coverage=lambda: refreshed.append(True),
+        )
+        self.addCleanup(dlg.force_close)
+        # Toggle an unrelated setting without saving, then click Refresh now and decline the save prompt.
+        dlg.imp_auto_update_check.setChecked(True)
+        with patch.object(settings_ui_module.QMessageBox, "question", return_value=0) as ask:
+            dlg._refresh_coverage_clicked()
+        ask.assert_called_once()
+        self.assertEqual(saved_calls, [])
+        self.assertEqual(refreshed, [])
+
+        # WelcomeDialog: Connect -> Back -> Continue without an account must NOT keep result_api_key.
+        completed = []
+        wd = WelcomeDialog(
+            None,
+            Settings(),
+            lambda *a: completed.append(a),
+            on_test=lambda _u, _k, done: done(True, "Connected as alice"),
+        )
+        self.addCleanup(wd.force_close)
+        wd._show_connect_step()
+        wd.key_edit.setText("ak_secret")
+        wd._on_connect_clicked()
+        self.assertEqual(wd.result_api_key, "ak_secret")
+        wd._show_modules_step()
+        wd.secondary_button.click()
+        self.assertEqual(wd.result_api_key, "")
+        self.assertEqual(len(completed), 1)
+
+    def test_deck_update_dialog_remove_toggle_does_not_mutate_global_pref(self):
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.update_ui import DeckUpdateDialog
+        from jiten_suite.importer.updater import DeckUpdatePlan, IncomingNote, RemovableNote
+        from jiten_suite.settings import DownloadPreferences
+
+        link = ImportedDeckLink(
+            anki_deck_id=10,
+            jiten_deck_id=42,
+            anki_deck_name="Yotsuba",
+            download_payload={"format": 1, "downloadType": 1},
+        )
+        plan = DeckUpdatePlan(
+            anki_deck_id=10,
+            anki_deck_name="Yotsuba",
+            jiten_deck_id=42,
+            jiten_title="Yotsuba",
+            to_add=[
+                IncomingNote(
+                    model_name="Lapis",
+                    field_names=["Expression", "ExpressionReading"],
+                    fields={"Expression": "牛乳", "ExpressionReading": "ぎゅうにゅう"},
+                    tags=[],
+                    word="牛乳",
+                    reading="ぎゅうにゅう",
+                    id_key="id:1:0",
+                )
+            ],
+            to_remove=[RemovableNote(note_id=5, word="犬", reading="いぬ", id_key="id:2:0")],
+            already_present=2,
+            skipped_deleted=1,
+            protected_removed=0,
+        )
+        pref_calls = []
+
+        dlg = DeckUpdateDialog(
+            None,
+            link=link,
+            jiten_title="Yotsuba",
+            change_label="+1 subdeck",
+            has_update_badge=True,
+            authenticated=True,
+            download_prefs=DownloadPreferences(),
+            default_remove_unstudied=False,
+            on_check=lambda _payload, done: done(plan, None),
+            on_apply=lambda *_a: None,
+            on_skip=lambda: None,
+            on_unlink=lambda: (True, ""),
+            on_set_ignore=lambda _v: None,
+            on_set_remove_pref=lambda v: pref_calls.append(v),
+        )
+        self.addCleanup(dlg.close)
+        QApplication.processEvents()
+        self.assertFalse(dlg.remove_check.isHidden())
+        self.assertIn("untouched new card", dlg.remove_check.text())
+        self.assertIn("Skipped 1 previously deleted card", dlg.status_label.text())
+        dlg.remove_check.setChecked(True)
+        dlg.remove_check.setChecked(False)
+        dlg.reject()
+        self.assertEqual(pref_calls, [])
+
+    def test_settings_enable_deck_updates_toggle_controls_sub_options(self):
+        dlg = SettingsDialog(
+            parent=None,
+            col=_DummyCol(),
+            settings=Settings(api_key="ak_test", setup_done=True),
+            on_save=lambda _s: None,
+            on_sync=lambda _f: None,
+            on_test=lambda _u, _k, _d: None,
+            get_status=lambda: {},
+        )
+        self.addCleanup(dlg.force_close)
+        self.assertTrue(dlg.imp_updates_enabled_check.isChecked())
+        self.assertTrue(dlg._imp_update_opts.isEnabled())
+        dlg.imp_updates_enabled_check.setChecked(False)
+        self.assertFalse(dlg._imp_update_opts.isEnabled())
+        collected = dlg._collect()
+        self.assertFalse(collected.importer.enable_deck_updates)
+
+        dlg.backup_keep_spin.setValue(1)
+        self.assertEqual(dlg._backup_unit_label.text(), "backup")
+        dlg.backup_keep_spin.setValue(3)
+        self.assertEqual(dlg._backup_unit_label.text(), "backups")
+
+    def test_multi_deck_update_dialog_distinguishes_failed_checks(self):
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.update_ui import UpdateAllDecksDialog
+        from jiten_suite.importer.updater import DeckUpdatePlan
+
+        link1 = ImportedDeckLink(anki_deck_id=10, jiten_deck_id=1, anki_deck_name="Deck A", download_payload={"deckId": 1})
+        link2 = ImportedDeckLink(anki_deck_id=20, jiten_deck_id=2, anki_deck_name="Deck B", download_payload={"deckId": 2})
+        empty_plan = DeckUpdatePlan(
+            anki_deck_id=10,
+            anki_deck_name="Deck A",
+            jiten_deck_id=1,
+            incoming_total=1,
+            deck_total_notes=1,
+            to_add=[],
+            to_remove=[],
+            already_present=1,
+            skipped_deleted=0,
+            protected_removed=0,
+        )
+
+        cases = [
+            ([(link1, empty_plan, None), (link2, empty_plan, None)], "All decks are up to date."),
+            ([(link1, empty_plan, None), (link2, None, "boom")], "No updates found. 1 deck couldn't be checked."),
+            ([(link1, None, "a"), (link2, None, "b")], "Couldn't check any decks for updates."),
+        ]
+        for results, expected in cases:
+            dlg = UpdateAllDecksDialog(
+                None,
+                deck_count=2,
+                default_remove_unstudied=False,
+                on_check_all=lambda _progress, done, res=results: done(res),
+                on_apply_all=lambda *_a: None,
+                on_skip_all=lambda: None,
+                on_set_remove_pref=lambda _v: None,
+            )
+            self.addCleanup(dlg.close)
+            QApplication.processEvents()
+            self.assertEqual(dlg.status_label.text(), expected)
+
+    def test_gear_menu_link_to_jiten_and_importer_focus_for_link(self):
+        import tempfile
+        from types import SimpleNamespace
+
+        from aqt.qt import QMenu
+
+        from jiten_suite.client import DeckPage, MediaDeck
+        from jiten_suite.deck_tools.controller import DeckToolsController
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+        from jiten_suite.importer.ui import ImporterDialog
+        from jiten_suite.settings import ImporterSettings, Settings
+        from jiten_suite.sync.snapshot import SnapshotStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SnapshotStore(os.path.join(tmp, "snap.sqlite"))
+            imp_store = ImportedDeckStore(os.path.join(tmp, "imported.json"))
+            imp_store.record(
+                "User 1",
+                ImportedDeckLink(anki_deck_id=10, anki_deck_name="Linked Deck", jiten_deck_id=42),
+            )
+            fake_mw = SimpleNamespace(
+                col=SimpleNamespace(
+                    decks=SimpleNamespace(get=lambda did, default=False: {"id": did, "name": "D", "dyn": 0})
+                )
+            )
+
+            settings = Settings(api_key="ak_test", setup_done=True)
+            linked_calls: list[int] = []
+            dt = DeckToolsController(
+                mw=fake_mw,
+                store=store,
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_name=lambda: "User 1",
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                notify=lambda *_a: None,
+                run_background=lambda *_a: None,
+                imported_store=imp_store,
+                on_update_linked_deck=lambda _did: None,
+                on_link_anki_deck=lambda did: linked_calls.append(did),
+            )
+
+            # Unlinked deck -> shows Link to Jiten…
+            m_unlinked = QMenu()
+            dt.on_deck_options_menu(m_unlinked, 20)
+            unlinked_labels = [a.text() for a in m_unlinked.actions()]
+            self.assertIn("Link to Jiten…", unlinked_labels)
+            self.assertFalse(any("Update from Jiten" in a for a in unlinked_labels))
+            next(a for a in m_unlinked.actions() if a.text() == "Link to Jiten…").trigger()
+            self.assertEqual(linked_calls, [20])
+
+            # Linked deck -> shows Update from Jiten…, not Link to Jiten…
+            m_linked = QMenu()
+            dt.on_deck_options_menu(m_linked, 10)
+            linked_labels = [a.text() for a in m_linked.actions()]
+            self.assertNotIn("Link to Jiten…", linked_labels)
+            self.assertTrue(any("Update from Jiten" in a for a in linked_labels))
+
+            # Importer disabled -> shows neither
+            settings = Settings(api_key="ak_test", setup_done=True, importer=ImporterSettings(enabled=False))
+            m_off = QMenu()
+            dt.on_deck_options_menu(m_off, 20)
+            self.assertNotIn("Link to Jiten…", [a.text() for a in m_off.actions()])
+
+            # ImporterDialog initial_search + focus_for_link from non-catalog tab
+            queries: list[str] = []
+            deck = MediaDeck(deck_id=10, media_type=9, original_title="よつばと！", english_title="Yotsuba&!", unique_word_count=500)
+            page = DeckPage(decks=[deck], total_items=1, page_size=10, offset=0)
+
+            def fetch_decks(query, done):
+                queries.append(query.get("title_filter", ""))
+                done(page, None)
+
+            link_calls: list[tuple[int, int, str, int | None]] = []
+            notices: list[str] = []
+            dlg = ImporterDialog(
+                None,
+                Settings(api_key="test-key"),
+                on_open_settings=lambda: None,
+                on_fetch_decks=fetch_decks,
+                on_fetch_detail=lambda *_a: None,
+                on_count=lambda *_a: None,
+                on_get_cached_count=lambda *_a: None,
+                on_get_cached_detail=lambda *_a: None,
+                on_load_cover=lambda *_a: None,
+                on_import=lambda *_a: None,
+                on_save_prefs=lambda *_a: None,
+                on_link_deck=lambda jid, aid, aname, pjid: (link_calls.append((jid, aid, aname, pjid)) or True, f"Linked to {aname}."),
+                on_notify=lambda msg, _ms: notices.append(msg),
+                initial_search="Yotsuba&!",
+                preferred_link_deck_id=20,
+                preferred_link_deck_name="Yotsuba&!",
+            )
+            self.addCleanup(dlg.close)
+            self.assertEqual(dlg.windowTitle(), "Link Anki deck to Jiten")
+            self.assertFalse(dlg._link_banner.isHidden())
+            self.assertIn("Yotsuba&!", dlg._link_banner_label.text())
+            self.assertTrue(dlg.import_btn.isHidden())
+            self.assertTrue(dlg._strat_group.isHidden())
+            self.assertTrue(dlg._opt_group.isHidden())
+            self.assertTrue(dlg._dest_group.isHidden())
+            self.assertTrue(dlg.count_label.isHidden())
+            self.assertEqual(dlg.link_btn.text(), "Link deck")
+            self.assertEqual(dlg.link_btn.objectName(), "jimp-primary")
+            self.assertEqual(dlg.search_edit.text(), "Yotsuba&!")
+            self.assertEqual(queries, ["Yotsuba&!"])
+
+            # Switch to import mode restores normal Importer UI
+            dlg.exit_link_mode()
+            self.assertEqual(dlg.windowTitle(), "Import from Jiten")
+            self.assertTrue(dlg._link_banner.isHidden())
+            self.assertFalse(dlg.import_btn.isHidden())
+            self.assertFalse(dlg._opt_group.isHidden())
+            self.assertEqual(dlg.link_btn.objectName(), "jimp-secondary")
+
+            # Re-enter link mode from another tab and click Link deck directly
+            dlg._select_source("ongoing")
+            dlg.focus_for_link(search_text="Bakemonogatari", anki_deck_id=30, anki_deck_name="My Bake Deck")
+            self.assertEqual(dlg._source, "catalog")
+            self.assertEqual(dlg.search_edit.text(), "Bakemonogatari")
+            self.assertIn("My Bake Deck", dlg._link_banner_label.text())
+            self.assertEqual(queries[-1], "Bakemonogatari")
+
+            dlg._link_clicked()
+            self.assertEqual(link_calls, [(10, 30, "My Bake Deck", None)])
+            self.assertEqual(notices, ["Linked to My Bake Deck."])
 
 
 if __name__ == "__main__":

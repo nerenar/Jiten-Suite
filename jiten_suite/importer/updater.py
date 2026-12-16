@@ -1,0 +1,815 @@
+"""Non-destructive Jiten deck updater: diffs a fresh .apkg against a linked Anki deck."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import zipfile
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..anki_helpers import find_sync_mapping, iter_chunks, kata_to_hira, safe_deck_and_child_ids
+from ..card_info.extract import extract_jiten_word_id, extract_word_and_reading
+from ..client import (
+    DOWNLOAD_TYPE_FULL,
+    DOWNLOAD_TYPE_OCCURRENCE_COUNT,
+    DOWNLOAD_TYPE_TARGET_COVERAGE,
+    DOWNLOAD_TYPE_TOP_CHRONOLOGICAL,
+    DOWNLOAD_TYPE_TOP_DECK_FREQ,
+    DOWNLOAD_TYPE_TOP_GLOBAL_FREQ,
+)
+from ..imported_decks import ImportedDeckLink
+from ..settings import NoteTypeMapping, Settings
+from .importer import ImportValidationError, remove_temp_file, validate_apkg_bytes
+
+# Fields Jiten .apkg exports always leave empty. If any of these has content on a New card,
+# treat the note as user-enriched (e.g. Yomitan audio/image) and never auto-remove it.
+_USER_ENRICHED_FIELDS = frozenset(
+    {
+        "expressionaudio",
+        "sentenceaudio",
+        "picture",
+        "definitionpicture",
+        "hint",
+        "selectiontext",
+    }
+)
+
+
+def _is_kana_only(text: str) -> bool:
+    if not text:
+        return False
+    for ch in text:
+        code = ord(ch)
+        if not ((0x3041 <= code <= 0x3096) or (0x30A1 <= code <= 0x30F6) or ch in ("ー", "・", "ゝ", "ゞ", "ヽ", "ヾ")):
+            return False
+    return True
+
+
+def describe_download_payload(payload: dict[str, Any] | None) -> str:
+    """Short human-readable summary of a saved Jiten DeckDownloadRequest payload."""
+    if not isinstance(payload, dict) or not payload:
+        return ""
+    dtype = payload.get("downloadType")
+    parts: list[str] = []
+    if dtype == DOWNLOAD_TYPE_FULL:
+        parts.append("Full deck")
+    elif dtype == DOWNLOAD_TYPE_TOP_GLOBAL_FREQ:
+        parts.append(f"Global freq {payload.get('minFrequency', 0)}-{payload.get('maxFrequency', 0)}")
+    elif dtype == DOWNLOAD_TYPE_TOP_DECK_FREQ:
+        parts.append(f"Deck freq {payload.get('minFrequency', 0)}-{payload.get('maxFrequency', 0)}")
+    elif dtype == DOWNLOAD_TYPE_TOP_CHRONOLOGICAL:
+        parts.append(f"Chronological {payload.get('minFrequency', 0)}-{payload.get('maxFrequency', 0)}")
+    elif dtype == DOWNLOAD_TYPE_TARGET_COVERAGE:
+        pct = payload.get("targetPercentage")
+        parts.append(f"Target {pct}%" if pct is not None else "Target coverage")
+    elif dtype == DOWNLOAD_TYPE_OCCURRENCE_COUNT:
+        if payload.get("maxOccurrences") is not None:
+            parts.append(f"Occurrences <= {payload.get('maxOccurrences')}")
+        elif payload.get("minOccurrences") is not None:
+            parts.append(f"Occurrences >= {payload.get('minOccurrences')}")
+        else:
+            parts.append("By occurrences")
+    else:
+        parts.append("Saved import options")
+
+    if payload.get("excludeAllTrackedWords"):
+        parts.append("Exclude all tracked")
+    elif payload.get("excludeMatureMasteredBlacklisted"):
+        parts.append("Exclude known")
+    if payload.get("excludeKana"):
+        parts.append("Exclude kana")
+    return " · ".join(parts)
+
+
+def note_content_hash(raw_flds: str, raw_tags: str = "") -> str:
+    """Short fingerprint of an Anki note's fields and normalized tags."""
+    norm_tags = " ".join(sorted({t.lower() for t in (raw_tags or "").split() if t}))
+    payload = f"{raw_flds or ''}\x1e{norm_tags}".encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()[:12]
+
+
+def make_id_key(word_id: int, reading_index: int) -> str:
+    return f"id:{int(word_id)}:{int(reading_index)}"
+
+
+def make_text_key(word: str, reading: str) -> str:
+    norm_reading = kata_to_hira(reading) if reading else ""
+    if not norm_reading and _is_kana_only(word):
+        norm_reading = kata_to_hira(word)
+    return f"txt:{word}\x1f{norm_reading}"
+
+
+def extract_note_keys(
+    field_names: list[str],
+    field_values: list[str],
+    *,
+    mapping: NoteTypeMapping | None = None,
+) -> tuple[str | None, str | None, str, str]:
+    """Returns (id_key, text_key, word, reading) for one Anki note."""
+    embedded = extract_jiten_word_id(field_values)
+    id_key = make_id_key(embedded[0], embedded[1]) if embedded is not None else None
+    word, reading, _ = extract_word_and_reading(
+        field_names,
+        field_values,
+        mapping=mapping,
+        require_japanese=False,
+    )
+    text_key = make_text_key(word, reading) if word else None
+    return id_key, text_key, word, reading
+
+
+@dataclass
+class IncomingNote:
+    model_name: str
+    field_names: list[str]
+    fields: dict[str, str]
+    tags: list[str]
+    word: str
+    reading: str
+    id_key: str | None = None
+    text_key: str | None = None
+
+    @property
+    def primary_key(self) -> str | None:
+        return self.id_key or self.text_key
+
+
+@dataclass
+class RemovableNote:
+    note_id: int
+    word: str
+    reading: str
+    id_key: str | None = None
+    text_key: str | None = None
+    expected_hash: str | None = None
+
+    @property
+    def primary_key(self) -> str | None:
+        return self.id_key or self.text_key
+
+
+@dataclass
+class DeckUpdatePlan:
+    anki_deck_id: int
+    anki_deck_name: str
+    jiten_deck_id: int
+    jiten_title: str = ""
+    jiten_unique_word_count: int | None = None
+    jiten_children_count: int | None = None
+    to_add: list[IncomingNote] = field(default_factory=list)
+    to_remove: list[RemovableNote] = field(default_factory=list)
+    already_present: int = 0
+    skipped_deleted: int = 0
+    protected_removed: int = 0
+    target_notetype_id: int | None = None
+    incoming_total: int = 0
+    deck_total_notes: int = 0
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.to_add or self.to_remove)
+
+
+@dataclass
+class DeckUpdateResult:
+    added_note_ids: list[int] = field(default_factory=list)
+    added_word_keys: list[str] = field(default_factory=list)
+    added_note_hashes: dict[int, str] = field(default_factory=dict)
+    removed_note_ids: list[int] = field(default_factory=list)
+    removed_word_keys: list[str] = field(default_factory=list)
+    skipped_remove_count: int = 0
+
+    def summary(self, deck_name: str = "") -> str:
+        parts: list[str] = []
+        if self.added_note_ids:
+            noun = "card" if len(self.added_note_ids) == 1 else "cards"
+            parts.append(f"{len(self.added_note_ids):,} {noun} added")
+        if self.removed_note_ids:
+            noun = "untouched new card" if len(self.removed_note_ids) == 1 else "untouched new cards"
+            parts.append(f"{len(self.removed_note_ids):,} {noun} removed")
+        counts = ", ".join(parts) if parts else "No changes made"
+        if deck_name:
+            return f"Updated {deck_name}: {counts}."
+        return f"Deck updated: {counts}."
+
+
+def _decompress_zstd(data: bytes) -> bytes:
+    try:
+        from compression import zstd as std_zstd  # type: ignore[import-not-found]
+
+        return std_zstd.decompress(data)
+    except Exception:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        return zstandard.ZstdDecompressor().decompress(data)
+    except Exception as exc:
+        raise ImportValidationError(
+            f"Cannot read zstd-compressed .apkg collection ({exc})."
+        ) from None
+
+
+def _read_models_from_db(db: sqlite3.Connection) -> dict[int, tuple[str, list[str]]]:
+    """Reads {mid: (model_name, field_names)} from either older col.models JSON or newer notetypes tables."""
+    models: dict[int, tuple[str, list[str]]] = {}
+    try:
+        row = db.execute("select models from col limit 1").fetchone()
+    except sqlite3.Error:
+        row = None
+    if row and row[0]:
+        try:
+            parsed = json.loads(str(row[0]))
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed:
+            for raw_mid, entry in parsed.items():
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    mid = int(raw_mid)
+                except (TypeError, ValueError):
+                    continue
+                name = str(entry.get("name") or "")
+                flds = entry.get("flds") or []
+                names = [str(f.get("name") or "") for f in flds if isinstance(f, dict)]
+                if names:
+                    models[mid] = (name, names)
+            if models:
+                return models
+
+    # Fallback for Anki 2.1.50+ schema (notetypes + fields tables).
+    try:
+        nt_rows = db.execute("select id, name from notetypes").fetchall()
+        fld_rows = db.execute("select ntid, ord, name from fields order by ntid, ord").fetchall()
+    except sqlite3.Error:
+        return models
+    fields_by_nt: dict[int, list[str]] = {}
+    for ntid, _ord, fname in fld_rows:
+        fields_by_nt.setdefault(int(ntid), []).append(str(fname or ""))
+    for ntid, nt_name in nt_rows:
+        mid = int(ntid)
+        names = fields_by_nt.get(mid, [])
+        if names:
+            models[mid] = (str(nt_name or ""), names)
+    return models
+
+
+def read_apkg_notes(apkg_bytes: bytes) -> list[IncomingNote]:
+    """Extracts ordered notes from a validated Jiten .apkg archive without importing into Anki."""
+    validate_apkg_bytes(apkg_bytes)
+    with zipfile.ZipFile(io.BytesIO(apkg_bytes), "r") as zf:
+        names = set(zf.namelist())
+        if "collection.anki21b" in names:
+            db_bytes = _decompress_zstd(zf.read("collection.anki21b"))
+        elif "collection.anki21" in names:
+            db_bytes = zf.read("collection.anki21")
+        elif "collection.anki2" in names:
+            db_bytes = zf.read("collection.anki2")
+        else:
+            raise ImportValidationError("The downloaded file is not a valid Anki deck package.")
+
+    fd, tmp_path = tempfile.mkstemp(prefix="jiten_apkg_read_", suffix=".sqlite")
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(db_bytes)
+        db = sqlite3.connect(f"{Path(tmp_path).as_uri()}?mode=ro", uri=True)
+        try:
+            models = _read_models_from_db(db)
+            rows = db.execute(
+                "select n.id, n.mid, n.tags, n.flds "
+                "from notes n "
+                "left join cards c on c.nid = n.id "
+                "group by n.id "
+                "order by coalesce(min(c.due), n.id), n.id"
+            ).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        raise ImportValidationError(f"Could not read notes from downloaded deck ({exc}).") from None
+    finally:
+        remove_temp_file(tmp_path)
+
+    notes: list[IncomingNote] = []
+    seen_keys: set[str] = set()
+    for _nid, mid, raw_tags, raw_flds in rows:
+        model_info = models.get(int(mid))
+        if model_info is None:
+            raise ImportValidationError("The downloaded deck package contains an unrecognized note type.")
+        model_name, field_names = model_info
+        values = str(raw_flds or "").split("\x1f")
+        if len(values) < len(field_names):
+            values.extend([""] * (len(field_names) - len(values)))
+        field_map = {field_names[i]: values[i] for i in range(len(field_names))}
+        tags = [t for t in str(raw_tags or "").split() if t]
+        id_key, text_key, word, reading = extract_note_keys(field_names, values)
+        dedupe_key = id_key or text_key
+        if dedupe_key:
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+        notes.append(
+            IncomingNote(
+                model_name=model_name,
+                field_names=list(field_names),
+                fields=field_map,
+                tags=tags,
+                word=word,
+                reading=reading,
+                id_key=id_key,
+                text_key=text_key,
+            )
+        )
+    return notes
+
+
+def _has_user_enriched_fields(field_names: list[str], field_values: list[str]) -> bool:
+    for idx, name in enumerate(field_names):
+        if name.strip().lower() in _USER_ENRICHED_FIELDS:
+            if idx < len(field_values) and field_values[idx].strip():
+                return True
+    return False
+
+
+def _model_field_names_lower(model: dict[str, Any]) -> list[str]:
+    return [
+        str(f.get("name") or "").strip().lower()
+        for f in (model.get("flds") or [])
+        if isinstance(f, dict) and str(f.get("name") or "").strip()
+    ]
+
+
+def _pick_target_notetype_id(
+    col: Any,
+    deck_mid_counts: Counter[int],
+    incoming_notes: list[IncomingNote],
+) -> int | None:
+    incoming_fields_lower: set[str] = set()
+    incoming_first_field = ""
+    incoming_model_name = ""
+    if incoming_notes:
+        incoming_model_name = incoming_notes[0].model_name.strip().lower()
+        incoming_names = [name.strip().lower() for name in incoming_notes[0].field_names if name.strip()]
+        incoming_fields_lower = set(incoming_names)
+        if incoming_names:
+            incoming_first_field = incoming_names[0]
+
+    def _is_compatible(flds_list: list[str]) -> bool:
+        if not flds_list:
+            return False
+        if not incoming_fields_lower:
+            return True
+        # Require the target note type's first (sort) field and incoming's primary word field to match,
+        # so adding incoming notes never creates blank-front cards on an unrelated note type.
+        if flds_list[0] not in incoming_fields_lower:
+            return False
+        if incoming_first_field and incoming_first_field not in set(flds_list):
+            return False
+        return True
+
+    for mid, _count in deck_mid_counts.most_common():
+        model = col.models.get(mid)
+        if not isinstance(model, dict):
+            continue
+        if _is_compatible(_model_field_names_lower(model)):
+            return mid
+
+    try:
+        all_models = list(col.models.all())
+    except Exception:
+        all_models = []
+    if incoming_model_name:
+        for model in all_models:
+            if isinstance(model, dict) and str(model.get("name") or "").strip().lower() == incoming_model_name:
+                mid = int(model.get("id") or 0)
+                if mid > 0 and _is_compatible(_model_field_names_lower(model)):
+                    return mid
+
+    best_mid: int | None = None
+    best_overlap = 1
+    for model in all_models:
+        if not isinstance(model, dict):
+            continue
+        mid = int(model.get("id") or 0)
+        if mid <= 0:
+            continue
+        flds_list = _model_field_names_lower(model)
+        if not _is_compatible(flds_list):
+            continue
+        overlap = len(set(flds_list) & incoming_fields_lower)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_mid = mid
+    return best_mid
+
+
+def _untouched_note_ids(col: Any, note_ids: list[int], allowed_deck_ids: set[int]) -> set[int]:
+    """Every sibling must be New in this deck, including after a review count reset."""
+    seen: set[int] = set()
+    protected: set[int] = set()
+    for chunk in iter_chunks(note_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        for nid, did, ctype, queue, reps, flags, history in col.db.all(
+            f"""select nid, did, type, queue, reps, flags,
+                       exists(select 1 from revlog where cid = c.id)
+                from cards c where nid in ({placeholders})""",
+            *chunk,
+        ):
+            seen.add(nid)
+            if did not in allowed_deck_ids or ctype or queue or reps or flags or history:
+                protected.add(nid)
+    return seen - protected
+
+
+def plan_deck_update(
+    col: Any,
+    link: ImportedDeckLink,
+    incoming_notes: list[IncomingNote],
+    *,
+    settings: Settings | None = None,
+    jiten_title: str = "",
+    jiten_unique_word_count: int | None = None,
+    jiten_children_count: int | None = None,
+) -> DeckUpdatePlan:
+    deck = col.decks.get(int(link.anki_deck_id), default=False)
+    deck_name = str(deck.get("name") or link.anki_deck_name) if isinstance(deck, dict) else link.anki_deck_name
+    deck_ids = sorted(safe_deck_and_child_ids(col, int(link.anki_deck_id)))
+    allowed_deck_ids = set(deck_ids)
+
+    note_rows: list[tuple[int, int, int, str, str]] = []
+    for chunk in iter_chunks(deck_ids, size=450):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = col.db.all(
+            f"select distinct n.id, n.mid, case when c.odid > 0 then c.odid else c.did end, n.flds, n.tags "
+            f"from cards c join notes n on n.id = c.nid "
+            f"where c.did in ({placeholders}) or c.odid in ({placeholders})",
+            *chunk,
+            *chunk,
+        )
+        for nid, mid, did_i, raw_flds, raw_tags in rows:
+            note_rows.append((int(nid), int(mid), int(did_i), str(raw_flds or ""), str(raw_tags or "")))
+
+    notes_by_id: dict[int, tuple[int, int, str, str]] = {}
+    for nid, mid, did_i, raw_flds, raw_tags in note_rows:
+        if nid not in notes_by_id:
+            notes_by_id[nid] = (mid, did_i, raw_flds, raw_tags)
+
+    field_names_cache: dict[int, list[str]] = {}
+    deck_children_cache: dict[int, set[int]] = {}
+    deck_mid_counts: Counter[int] = Counter()
+    existing_id_keys: set[str] = set()
+    existing_text_keys_without_id: set[str] = set()
+    existing_words_without_reading: set[str] = set()
+    all_existing_text_keys: set[str] = set()
+    existing_meta: dict[int, tuple[str | None, str | None, str, str, bool, str]] = {}
+
+    for nid, (mid, did_i, raw_flds, raw_tags) in notes_by_id.items():
+        deck_mid_counts[mid] += 1
+        if mid not in field_names_cache:
+            model = col.models.get(mid)
+            field_names_cache[mid] = list(col.models.field_names(model)) if model else []
+        fnames = field_names_cache[mid]
+        values = raw_flds.split("\x1f")
+        mapping = None
+        if settings is not None:
+            _in_sync, mapping = find_sync_mapping(
+                col,
+                did_i,
+                mid,
+                settings,
+                deck_children_cache=deck_children_cache,
+            )
+        id_key, text_key, word, reading = extract_note_keys(fnames, values, mapping=mapping)
+        if id_key:
+            existing_id_keys.add(id_key)
+        elif text_key:
+            existing_text_keys_without_id.add(text_key)
+            if word and not reading and not _is_kana_only(word):
+                existing_words_without_reading.add(word)
+        if text_key:
+            all_existing_text_keys.add(text_key)
+        enriched = _has_user_enriched_fields(fnames, values)
+        content_fp = note_content_hash(raw_flds, raw_tags)
+        existing_meta[nid] = (id_key, text_key, word, reading, enriched, content_fp)
+
+    incoming_id_keys = {n.id_key for n in incoming_notes if n.id_key}
+    incoming_text_keys = {n.text_key for n in incoming_notes if n.text_key}
+    incoming_text_keys_without_id = {n.text_key for n in incoming_notes if not n.id_key and n.text_key}
+    previously_imported_keys = set(link.imported_word_keys)
+    has_prev_id_keys = any(k.startswith("id:") for k in previously_imported_keys)
+
+    to_add: list[IncomingNote] = []
+    already_present = 0
+    skipped_deleted = 0
+    for note in incoming_notes:
+        is_present = False
+        if note.id_key and note.id_key in existing_id_keys:
+            is_present = True
+        elif note.id_key and note.text_key and note.text_key in existing_text_keys_without_id:
+            is_present = True
+        elif not note.id_key and note.text_key and note.text_key in all_existing_text_keys:
+            is_present = True
+        elif note.word and note.word in existing_words_without_reading:
+            is_present = True
+
+        if is_present:
+            already_present += 1
+            continue
+
+        if note.id_key and has_prev_id_keys:
+            was_imported_before = note.id_key in previously_imported_keys
+        else:
+            was_imported_before = bool(
+                (note.id_key and note.id_key in previously_imported_keys)
+                or (note.text_key and note.text_key in previously_imported_keys)
+            )
+        if was_imported_before:
+            skipped_deleted += 1
+            continue
+
+        to_add.append(note)
+
+    # Guardrail: only consider notes we explicitly recorded as imported by Jiten for this deck.
+    to_remove: list[RemovableNote] = []
+    protected_removed = 0
+    imported_nid_candidates = [nid for nid in link.imported_note_ids if nid in existing_meta]
+    if imported_nid_candidates:
+        untouched = _untouched_note_ids(col, imported_nid_candidates, allowed_deck_ids)
+        for nid in imported_nid_candidates:
+            id_key, text_key, word, reading, enriched, content_fp = existing_meta[nid]
+            if not id_key and not text_key:
+                continue
+            still_in_incoming = False
+            if id_key and id_key in incoming_id_keys:
+                still_in_incoming = True
+            elif not id_key and text_key and text_key in incoming_text_keys:
+                still_in_incoming = True
+            elif id_key and text_key and text_key in incoming_text_keys_without_id:
+                still_in_incoming = True
+            elif id_key and not incoming_id_keys and text_key and text_key in incoming_text_keys:
+                still_in_incoming = True
+            if still_in_incoming:
+                continue
+
+            saved_hash = link.imported_note_hashes.get(nid)
+            unverified_or_edited = (not saved_hash) or (content_fp != saved_hash)
+            if nid not in untouched or enriched or unverified_or_edited:
+                protected_removed += 1
+                continue
+
+            to_remove.append(
+                RemovableNote(
+                    note_id=nid,
+                    word=word,
+                    reading=reading,
+                    id_key=id_key,
+                    text_key=text_key,
+                    expected_hash=saved_hash or content_fp,
+                )
+            )
+
+    target_mid = _pick_target_notetype_id(col, deck_mid_counts, incoming_notes)
+    return DeckUpdatePlan(
+        anki_deck_id=int(link.anki_deck_id),
+        anki_deck_name=deck_name,
+        jiten_deck_id=int(link.jiten_deck_id),
+        jiten_title=jiten_title,
+        jiten_unique_word_count=(
+            max(0, int(jiten_unique_word_count)) if jiten_unique_word_count is not None else None
+        ),
+        jiten_children_count=(
+            max(0, int(jiten_children_count)) if jiten_children_count is not None else None
+        ),
+        to_add=to_add,
+        to_remove=to_remove,
+        already_present=already_present,
+        skipped_deleted=skipped_deleted,
+        protected_removed=protected_removed,
+        target_notetype_id=target_mid,
+        incoming_total=len(incoming_notes),
+        deck_total_notes=len(notes_by_id),
+    )
+
+
+def _populate_anki_note(note: Any, incoming: IncomingNote) -> None:
+    """Copies incoming field values onto an Anki Note by exact then case-insensitive field name."""
+    target_names = list(note.keys())
+    lower_incoming = {k.strip().lower(): v for k, v in incoming.fields.items()}
+    for fname in target_names:
+        if fname in incoming.fields:
+            note[fname] = incoming.fields[fname]
+        else:
+            key = fname.strip().lower()
+            if key in lower_incoming:
+                note[fname] = lower_incoming[key]
+    for tag in incoming.tags:
+        note.add_tag(tag)
+
+
+def apply_deck_update(
+    col: Any,
+    plan: DeckUpdatePlan,
+    *,
+    remove_unstudied: bool = True,
+) -> DeckUpdateResult:
+    """Applies a DeckUpdatePlan inside a single Anki undo entry. Must run inside QueryOp."""
+    if not plan.to_add and (not remove_unstudied or not plan.to_remove):
+        return DeckUpdateResult()
+
+    model = col.models.get(plan.target_notetype_id) if plan.target_notetype_id else None
+    if plan.to_add and model is None:
+        raise RuntimeError(
+            "Could not find a matching note type in Anki for the new cards. "
+            "Import the deck once via Jiten Import first."
+        )
+
+    # Re-verify untouched New card guardrails immediately before deleting (no race with reviews/moves/edits).
+    verified_remove_notes: list[RemovableNote] = []
+    skipped_remove = 0
+    if remove_unstudied and plan.to_remove:
+        allowed_deck_ids = safe_deck_and_child_ids(col, int(plan.anki_deck_id))
+        wanted_ids = [item.note_id for item in plan.to_remove]
+        untouched = _untouched_note_ids(col, wanted_ids, allowed_deck_ids)
+        notes_raw_by_nid: dict[int, tuple[int, str, str]] = {}
+        for chunk in iter_chunks(wanted_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            for nid, mid, raw_flds, raw_tags in col.db.all(
+                f"select id, mid, flds, tags from notes where id in ({placeholders})",
+                *chunk,
+            ):
+                notes_raw_by_nid[int(nid)] = (int(mid), str(raw_flds or ""), str(raw_tags or ""))
+        recheck_fnames: dict[int, list[str]] = {}
+        for item in plan.to_remove:
+            raw_note = notes_raw_by_nid.get(item.note_id)
+            if item.note_id not in untouched or raw_note is None:
+                skipped_remove += 1
+                continue
+            mid, raw_flds, raw_tags = raw_note
+            if mid not in recheck_fnames:
+                n_model = col.models.get(mid)
+                recheck_fnames[mid] = list(col.models.field_names(n_model)) if n_model else []
+            enriched = _has_user_enriched_fields(recheck_fnames[mid], raw_flds.split("\x1f"))
+            edited = item.expected_hash and note_content_hash(raw_flds, raw_tags) != item.expected_hash
+            if not enriched and not edited:
+                verified_remove_notes.append(item)
+            else:
+                skipped_remove += 1
+
+    undo_pos = col.add_custom_undo_entry("Jiten: Update deck") if hasattr(col, "add_custom_undo_entry") else None
+    added_note_ids: list[int] = []
+    added_word_keys: list[str] = []
+    added_note_hashes: dict[int, str] = {}
+    removed_note_ids: list[int] = []
+    removed_word_keys: list[str] = []
+
+    try:
+        if plan.to_add and model is not None:
+            built_notes: list[tuple[Any, IncomingNote]] = []
+            for inc in plan.to_add:
+                note = col.new_note(model)
+                _populate_anki_note(note, inc)
+                target_keys = list(note.keys())
+                if target_keys and inc.word and not str(note[target_keys[0]] or "").strip():
+                    raise RuntimeError(
+                        "The deck's note type doesn't match Jiten's fields. "
+                        "Import the deck once via Jiten Import first."
+                    )
+                built_notes.append((note, inc))
+
+            use_bulk = hasattr(col, "add_notes")
+            if use_bulk:
+                try:
+                    from anki.collection import AddNoteRequest
+
+                    requests = [
+                        AddNoteRequest(note=note, deck_id=int(plan.anki_deck_id))
+                        for note, _ in built_notes
+                    ]
+                    col.add_notes(requests)
+                except (ImportError, AttributeError, TypeError):
+                    use_bulk = False
+
+            if not use_bulk:
+                for note, _ in built_notes:
+                    col.add_note(note, int(plan.anki_deck_id))
+
+            for note, inc in built_notes:
+                nid = int(getattr(note, "id", 0) or 0)
+                if nid > 0:
+                    added_note_ids.append(nid)
+                if inc.id_key:
+                    added_word_keys.append(inc.id_key)
+                if inc.text_key:
+                    added_word_keys.append(inc.text_key)
+
+            if added_note_ids and hasattr(col, "db"):
+                for chunk in iter_chunks(added_note_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    for nid_raw, raw_flds, raw_tags in col.db.all(
+                        f"select id, flds, tags from notes where id in ({placeholders})",
+                        *chunk,
+                    ):
+                        added_note_hashes[int(nid_raw)] = note_content_hash(
+                            str(raw_flds or ""),
+                            str(raw_tags or ""),
+                        )
+
+        if verified_remove_notes:
+            nids_to_delete = [item.note_id for item in verified_remove_notes]
+            if hasattr(col, "remove_notes"):
+                col.remove_notes(nids_to_delete)
+            else:
+                col.remNotes(nids_to_delete)
+            removed_note_ids = list(nids_to_delete)
+            for item in verified_remove_notes:
+                if item.id_key:
+                    removed_word_keys.append(item.id_key)
+                if item.text_key:
+                    removed_word_keys.append(item.text_key)
+    finally:
+        if undo_pos is not None and hasattr(col, "merge_undo_entries"):
+            col.merge_undo_entries(undo_pos)
+
+    return DeckUpdateResult(
+        added_note_ids=added_note_ids,
+        added_word_keys=added_word_keys,
+        added_note_hashes=added_note_hashes,
+        removed_note_ids=removed_note_ids,
+        removed_word_keys=removed_word_keys,
+        skipped_remove_count=skipped_remove,
+    )
+
+
+def merge_link_after_update(
+    link: ImportedDeckLink,
+    result: DeckUpdateResult,
+    *,
+    unique_word_count: int | None,
+    children_deck_count: int | None,
+    imported_at: str,
+    download_payload: dict[str, Any] | None = None,
+) -> ImportedDeckLink:
+    """Returns an updated ImportedDeckLink reflecting applied additions, removals, and fresh Jiten counts."""
+    removed_nids = set(result.removed_note_ids)
+    kept_nids = [nid for nid in link.imported_note_ids if nid not in removed_nids]
+    seen_nids = set(kept_nids)
+    for nid in result.added_note_ids:
+        if nid not in seen_nids:
+            seen_nids.add(nid)
+            kept_nids.append(nid)
+
+    # Drop keys for notes that the updater itself removed (so if a later reparse restores them,
+    # they aren't mistaken for user-deleted cards), while keeping keys for manually deleted cards.
+    removed_keys = set(result.removed_word_keys)
+    kept_keys = [k for k in link.imported_word_keys if k not in removed_keys]
+    seen_keys = set(kept_keys)
+    for key in result.added_word_keys:
+        if key not in seen_keys:
+            seen_keys.add(key)
+            kept_keys.append(key)
+
+    kept_hashes = {
+        nid: h for nid, h in link.imported_note_hashes.items() if nid not in removed_nids
+    }
+    for nid, h in result.added_note_hashes.items():
+        if nid > 0 and h:
+            kept_hashes[nid] = h
+
+    return ImportedDeckLink(
+        anki_deck_id=link.anki_deck_id,
+        jiten_deck_id=link.jiten_deck_id,
+        anki_deck_name=link.anki_deck_name,
+        parent_jiten_deck_id=link.parent_jiten_deck_id,
+        imported_at=imported_at,
+        download_payload=dict(download_payload) if download_payload else link.download_payload,
+        jiten_unique_word_count=(
+            max(0, int(unique_word_count))
+            if unique_word_count is not None
+            else link.jiten_unique_word_count
+        ),
+        jiten_children_count=(
+            max(0, int(children_deck_count))
+            if children_deck_count is not None
+            else link.jiten_children_count
+        ),
+        dismissed_unique_word_count=None,
+        dismissed_children_count=None,
+        ignore_updates=link.ignore_updates,
+        imported_note_ids=kept_nids,
+        imported_word_keys=kept_keys,
+        imported_note_hashes=kept_hashes,
+        study_deck_id=link.study_deck_id,
+        study_deck_title=link.study_deck_title,
+    )

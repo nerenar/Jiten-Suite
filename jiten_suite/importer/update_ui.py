@@ -1,0 +1,871 @@
+"""Qt5 and Qt6 compatible preview dialog for updating a linked Anki deck from Jiten."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from aqt.qt import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSize,
+    QSizePolicy,
+    Qt,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..client import DOWNLOAD_TYPE_FULL, ORDER_IMPORT_ORDER, DownloadOptions, build_download_payload
+from ..imported_decks import ImportedDeckLink
+from ..qt_helpers import fit_dialog_height, qt_enum as _enum, wrap_label
+from ..settings import DEFAULT_ORDER, DownloadPreferences
+from .updater import DeckUpdatePlan, DeckUpdateResult, describe_download_payload
+
+_PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
+_DELETE_ON_CLOSE = _enum(Qt, "WidgetAttribute", "WA_DeleteOnClose")
+_ADJUST_TO_CONTENTS = _enum(QComboBox, "SizeAdjustPolicy", "AdjustToContents")
+_POL_EXPANDING = _enum(QSizePolicy, "Policy", "Expanding")
+_POL_FIXED = _enum(QSizePolicy, "Policy", "Fixed")
+_POL_PREFERRED = _enum(QSizePolicy, "Policy", "Preferred")
+_ALIGN_LEFT = _enum(Qt, "AlignmentFlag", "AlignLeft")
+_ALIGN_TOP = _enum(Qt, "AlignmentFlag", "AlignTop")
+_ITEM_IS_CHECKABLE = _enum(Qt, "ItemFlag", "ItemIsUserCheckable")
+_ITEM_IS_ENABLED = _enum(Qt, "ItemFlag", "ItemIsEnabled")
+_CHECKED = _enum(Qt, "CheckState", "Checked")
+_USER_ROLE = _enum(Qt, "ItemDataRole", "UserRole")
+_MSG_YES = _enum(QMessageBox, "StandardButton", "Yes")
+_MSG_NO = _enum(QMessageBox, "StandardButton", "No")
+
+MAX_PREVIEW_LINES = 200
+
+
+class _PreviewBox(QPlainTextEdit):
+    """Read-only preview list whose sizeHint tracks the actual content height without blocking user resizing."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._preferred_height = 72
+        self.setReadOnly(True)
+        self.setMinimumHeight(72)
+
+    def set_preferred_height(self, height: int) -> None:
+        h = max(72, int(height))
+        self._preferred_height = h
+        self.setMinimumHeight(min(h, 96))
+        self.updateGeometry()
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        return QSize(base.width(), min(self._preferred_height, 96))
+
+    def sizeHint(self) -> QSize:
+        base = super().sizeHint()
+        return QSize(base.width(), self._preferred_height)
+
+
+def _wrap(text: str) -> QLabel:
+    label = wrap_label(text)
+    label.setTextFormat(_PLAIN_TEXT)
+    label.setAlignment(_ALIGN_LEFT | _ALIGN_TOP)
+    label.setSizePolicy(_POL_EXPANDING, _POL_PREFERRED)
+    return label
+
+
+def _format_preview_lines(plan: DeckUpdatePlan, include_removals: bool) -> str:
+    lines: list[str] = []
+    if plan.to_add:
+        lines.append(f"New cards to add ({len(plan.to_add):,}):")
+        for note in plan.to_add[:MAX_PREVIEW_LINES]:
+            if note.reading and note.reading != note.word:
+                lines.append(f"  + {note.word} ({note.reading})")
+            else:
+                lines.append(f"  + {note.word or '(blank)'}")
+        if len(plan.to_add) > MAX_PREVIEW_LINES:
+            lines.append(f"  … and {len(plan.to_add) - MAX_PREVIEW_LINES:,} more")
+    if include_removals and plan.to_remove:
+        if lines:
+            lines.append("")
+        lines.append(f"Untouched new cards to remove ({len(plan.to_remove):,}):")
+        for item in plan.to_remove[:MAX_PREVIEW_LINES]:
+            if item.reading and item.reading != item.word:
+                lines.append(f"  - {item.word} ({item.reading})")
+            else:
+                lines.append(f"  - {item.word or f'Note {item.note_id}'}")
+        if len(plan.to_remove) > MAX_PREVIEW_LINES:
+            lines.append(f"  … and {len(plan.to_remove) - MAX_PREVIEW_LINES:,} more")
+    return "\n".join(lines)
+
+
+def build_preset_payload(
+    preset: str,
+    *,
+    authenticated: bool,
+    prefs: DownloadPreferences,
+) -> dict[str, Any]:
+    """Builds a Jiten download payload for a manually-linked deck without saved import options."""
+    if preset == "importer_prefs":
+        opts = DownloadOptions.from_preferences(prefs)
+        if opts.order == ORDER_IMPORT_ORDER:
+            opts.order = DEFAULT_ORDER
+        return build_download_payload(opts, authenticated=authenticated)
+    if preset == "full_all":
+        opts = DownloadOptions(mode="manual", manual_type=DOWNLOAD_TYPE_FULL)
+        return build_download_payload(opts, authenticated=authenticated)
+    opts = DownloadOptions(
+        mode="manual",
+        manual_type=DOWNLOAD_TYPE_FULL,
+        exclude_mature_mastered_blacklisted=authenticated,
+    )
+    return build_download_payload(opts, authenticated=authenticated)
+
+
+class DeckUpdateDialog(QDialog):
+    """Preview-first dialog for pulling new cards (and optionally cleaning removed New cards) from Jiten."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        link: ImportedDeckLink,
+        jiten_title: str,
+        change_label: str,
+        has_update_badge: bool,
+        authenticated: bool,
+        download_prefs: DownloadPreferences,
+        default_remove_unstudied: bool,
+        on_check: Callable[
+            [dict[str, Any], Callable[[DeckUpdatePlan | None, Exception | None], None]],
+            None,
+        ],
+        on_apply: Callable[
+            [
+                DeckUpdatePlan,
+                bool,
+                dict[str, Any],
+                Callable[[DeckUpdateResult | None, Exception | None], None],
+            ],
+            None,
+        ],
+        on_skip: Callable[[], None],
+        on_unlink: Callable[[], tuple[bool, str]] | None = None,
+        on_set_ignore: Callable[[bool], None],
+        on_set_remove_pref: Callable[[bool], None],
+        coverage_enabled: bool = True,
+    ):
+        super().__init__(parent)
+        self._link = link
+        self._has_update_badge = bool(has_update_badge)
+        self._authenticated = authenticated
+        self._download_prefs = download_prefs
+        self._on_check = on_check
+        self._on_apply = on_apply
+        self._on_skip = on_skip
+        self._on_unlink = on_unlink
+        self._on_set_ignore = on_set_ignore
+        self._on_set_remove_pref = on_set_remove_pref
+        self._coverage_enabled = coverage_enabled
+        self._plan: DeckUpdatePlan | None = None
+        self._active_payload: dict[str, Any] | None = dict(link.download_payload) if link.download_payload else None
+        self._plans_by_preset: dict[str, tuple[DeckUpdatePlan, dict[str, Any]]] = {}
+        self._busy = False
+        self._closed = False
+
+        self.setAttribute(_DELETE_ON_CLOSE, True)
+        self.setWindowTitle("Update linked Jiten deck")
+        self.setMinimumWidth(580)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        fallback_title = (
+            f"Jiten Study Deck #{link.study_deck_id}" if link.is_study_deck else f"Jiten Deck #{link.jiten_deck_id}"
+        )
+        deck_title = link.anki_deck_name or jiten_title or fallback_title
+        heading = _wrap(f"Update {deck_title}")
+        hfont = heading.font()
+        hfont.setBold(True)
+        hfont.setPointSize(hfont.pointSize() + 1)
+        heading.setFont(hfont)
+        layout.addWidget(heading)
+
+        sub_parts: list[str] = []
+        if jiten_title and jiten_title != deck_title:
+            sub_parts.append(jiten_title)
+        if change_label:
+            sub_parts.append(change_label)
+        if sub_parts:
+            sub = _wrap(" · ".join(sub_parts))
+            sub.setStyleSheet("color: palette(placeholder-text);")
+            layout.addWidget(sub)
+
+        if link.has_saved_options:
+            opts_summary = describe_download_payload(link.download_payload)
+            if opts_summary:
+                opts_lbl = _wrap(f"Options: {opts_summary}")
+                opts_lbl.setStyleSheet("color: palette(placeholder-text);")
+                layout.addWidget(opts_lbl)
+
+        # Fallback options picker when a linked deck has no saved download payload.
+        self._preset_row = QWidget()
+        preset_layout = QHBoxLayout(self._preset_row)
+        preset_layout.setContentsMargins(0, 0, 0, 0)
+        preset_layout.setSpacing(8)
+        preset_label = QLabel("Download options:")
+        self.preset_combo = QComboBox()
+        self.preset_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
+        self.preset_combo.setSizePolicy(_POL_EXPANDING, _POL_FIXED)
+        if authenticated:
+            self.preset_combo.addItem("Full deck (exclude known words)", "full_exclude_known")
+        self.preset_combo.addItem("Full deck (all words)", "full_all")
+        self.preset_combo.addItem("Last used Jiten Import options", "importer_prefs")
+        self.preset_combo.setMinimumWidth(self.preset_combo.sizeHint().width() + 16)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        self.check_btn = QPushButton("Check for updates")
+        self.check_btn.clicked.connect(self._on_check_clicked)
+        preset_layout.addWidget(preset_label)
+        preset_layout.addWidget(self.preset_combo, 1)
+        preset_layout.addWidget(self.check_btn)
+        self._preset_row.setVisible(not link.has_saved_options)
+        layout.addWidget(self._preset_row)
+
+        if not link.has_saved_options:
+            hint = _wrap("Linked without saved Jiten Import options. Pick which cards to compare against.")
+            hint.setStyleSheet("color: palette(placeholder-text);")
+            layout.addWidget(hint)
+
+        self.status_label = _wrap(
+            "Checking Jiten for updates…" if link.has_saved_options else "Click Check for updates to preview changes."
+        )
+        layout.addWidget(self.status_label)
+
+        self.preview_box = _PreviewBox()
+        self.preview_box.setVisible(False)
+        layout.addWidget(self.preview_box, 1)
+
+        self.remove_check = QCheckBox("")
+        self.remove_check.setChecked(bool(default_remove_unstudied))
+        self.remove_check.setToolTip(
+            "Only removes untouched new cards originally imported from Jiten. "
+            "This can include words excluded by your import filters. "
+            "You can undo this change in Anki."
+        )
+        self.remove_check.setVisible(False)
+        self.remove_check.toggled.connect(self._on_remove_toggled)
+        layout.addWidget(self.remove_check)
+
+        self.ignore_check = QCheckBox("Disable automatic update checks for this deck")
+        self.ignore_check.setToolTip("Saved immediately.")
+        self.ignore_check.setChecked(bool(link.ignore_updates))
+        self.ignore_check.setVisible(link.has_saved_options and not link.is_study_deck)
+        self.ignore_check.toggled.connect(self._on_ignore_toggled)
+        layout.addWidget(self.ignore_check)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.skip_btn = QPushButton("Skip this update")
+        self.skip_btn.setToolTip("Dismiss this update notice until Jiten adds more changes to this deck.")
+        self.skip_btn.setVisible(bool(self._has_update_badge and not link.ignore_updates and not link.is_study_deck))
+        self.skip_btn.clicked.connect(self._on_skip_clicked)
+        btn_row.addWidget(self.skip_btn)
+
+        self.retry_btn = QPushButton("Retry")
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(self._on_retry_clicked)
+        btn_row.addWidget(self.retry_btn)
+
+        self.unlink_btn = QPushButton("Unlink…")
+        self.unlink_btn.setToolTip("Unlink this deck from Jiten. Your Anki cards won't be deleted.")
+        self.unlink_btn.setVisible(self._on_unlink is not None)
+        self.unlink_btn.clicked.connect(self._on_unlink_clicked)
+        btn_row.addWidget(self.unlink_btn)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.apply_btn = QPushButton("Update deck")
+        self.apply_btn.setDefault(True)
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_apply_clicked)
+        btn_row.addWidget(self.apply_btn)
+        layout.addLayout(btn_row)
+        self._fit_size()
+
+        if self._active_payload is not None:
+            self._start_check(self._active_payload)
+
+    def _fit_size(self) -> None:
+        layout = self.layout()
+        if layout is None:
+            return
+        layout.invalidate()
+        layout.activate()
+        max_w = 820
+        screen = self.screen() if hasattr(self, "screen") else None
+        if screen is not None:
+            try:
+                avail_w = int(screen.availableGeometry().width())
+                if avail_w > 0:
+                    max_w = max(580, min(max_w, avail_w - 60))
+            except Exception:
+                pass
+        desired_w = max(620, self.width(), self.minimumSizeHint().width(), layout.sizeHint().width())
+        target_w = min(desired_w, max_w)
+        if layout.hasHeightForWidth():
+            target_h = layout.heightForWidth(target_w)
+        else:
+            target_h = layout.sizeHint().height()
+        final_h = max(target_h + 12, layout.sizeHint().height() + 12, layout.minimumSize().height() + 12)
+        self.resize(target_w, final_h)
+
+    def closeEvent(self, event: Any) -> None:
+        self._closed = True
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._closed = True
+        super().reject()
+
+    def _on_ignore_toggled(self, checked: bool) -> None:
+        self._on_set_ignore(bool(checked))
+        if checked:
+            self.skip_btn.setVisible(False)
+        elif self._has_update_badge and (self._plan is None or self._plan.has_changes):
+            self.skip_btn.setVisible(True)
+
+    def _on_retry_clicked(self) -> None:
+        if self._busy:
+            return
+        if self._active_payload is not None:
+            preset_key = None if self._link.has_saved_options else str(self.preset_combo.currentData() or "")
+            self._start_check(self._active_payload, preset_key=preset_key)
+
+    def _on_remove_toggled(self, _checked: bool) -> None:
+        if self._plan is not None:
+            self._render_plan(self._plan)
+
+    def _on_preset_changed(self, _index: int = 0) -> None:
+        if self._busy or self._link.has_saved_options:
+            return
+        preset = str(self.preset_combo.currentData() or "")
+        cached = self._plans_by_preset.get(preset)
+        if cached is not None:
+            plan, payload = cached
+            self._plan = plan
+            self._active_payload = payload
+            self._render_plan(plan)
+            return
+        self._plan = None
+        self._active_payload = None
+        self.apply_btn.setEnabled(False)
+        self.preview_box.clear()
+        self.preview_box.setVisible(False)
+        self.remove_check.setVisible(False)
+        self.status_label.setText("Click Check for updates to preview changes.")
+
+    def _on_check_clicked(self) -> None:
+        if self._busy:
+            return
+        preset = str(self.preset_combo.currentData() or "full_exclude_known")
+        try:
+            payload = build_preset_payload(
+                preset,
+                authenticated=self._authenticated,
+                prefs=self._download_prefs,
+            )
+        except Exception as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._active_payload = payload
+        self._start_check(payload, preset_key=preset)
+
+    def _start_check(self, payload: dict[str, Any], *, preset_key: str | None = None) -> None:
+        self._busy = True
+        self._plan = None
+        self.apply_btn.setEnabled(False)
+        self.check_btn.setEnabled(False)
+        self.preset_combo.setEnabled(False)
+        self.unlink_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.retry_btn.setVisible(False)
+        self.preview_box.setVisible(False)
+        self.remove_check.setVisible(False)
+        self.status_label.setText("Checking for deck updates on Jiten…")
+
+        def done(plan: DeckUpdatePlan | None, error: Exception | None) -> None:
+            if self._closed:
+                return
+            try:
+                self._busy = False
+                self.check_btn.setEnabled(True)
+                self.preset_combo.setEnabled(True)
+                self.unlink_btn.setEnabled(True)
+                self.skip_btn.setEnabled(True)
+                if error is not None:
+                    self.status_label.setText(f"Could not check for updates: {error}")
+                    if self._link.has_saved_options:
+                        self.retry_btn.setVisible(True)
+                    return
+                if plan is None:
+                    self.status_label.setText("Could not inspect deck updates.")
+                    if self._link.has_saved_options:
+                        self.retry_btn.setVisible(True)
+                    return
+                if preset_key is not None:
+                    self._plans_by_preset[preset_key] = (plan, payload)
+                self._plan = plan
+                self._render_plan(plan)
+            except RuntimeError:
+                pass
+
+        self._on_check(payload, done)
+
+    def _render_plan(self, plan: DeckUpdatePlan) -> None:
+        add_n = len(plan.to_add)
+        rem_n = len(plan.to_remove)
+        include_rem = bool(rem_n and self.remove_check.isChecked())
+
+        if rem_n:
+            noun = "untouched new card" if rem_n == 1 else "untouched new cards"
+            self.remove_check.setText(f"Remove {rem_n:,} {noun} no longer included by Jiten")
+            self.remove_check.setVisible(True)
+        else:
+            self.remove_check.setVisible(False)
+
+        if add_n == 0 and rem_n == 0:
+            extras: list[str] = []
+            if plan.already_present:
+                extras.append(f"{plan.already_present:,} already in deck")
+            if plan.skipped_deleted:
+                c_noun = "card" if plan.skipped_deleted == 1 else "cards"
+                extras.append(f"Skipped {plan.skipped_deleted:,} previously deleted {c_noun}")
+            suffix = f" ({', '.join(extras)})" if extras else ""
+            self.status_label.setText(f"Your Anki deck is already up to date with Jiten.{suffix}")
+            self.preview_box.setVisible(False)
+            self.apply_btn.setEnabled(False)
+            self.skip_btn.setVisible(False)
+            self.cancel_btn.setText("Close")
+            self._fit_size()
+            return
+
+        parts: list[str] = []
+        if add_n:
+            noun = "new card" if add_n == 1 else "new cards"
+            parts.append(f"{add_n:,} {noun} to add")
+        if plan.already_present:
+            parts.append(f"{plan.already_present:,} already in deck")
+        if plan.deck_total_notes > plan.already_present and plan.incoming_total > 0:
+            parts.append(f"{plan.deck_total_notes:,} total in Anki deck")
+        if plan.skipped_deleted:
+            c_noun = "card" if plan.skipped_deleted == 1 else "cards"
+            parts.append(f"Skipped {plan.skipped_deleted:,} previously deleted {c_noun}")
+        if plan.protected_removed:
+            p_noun = "card" if plan.protected_removed == 1 else "cards"
+            parts.append(f"{plan.protected_removed:,} studied/edited {p_noun} kept")
+        self.status_label.setText(" · ".join(parts) if parts else "Ready to update.")
+
+        preview_text = _format_preview_lines(plan, include_removals=include_rem)
+        if preview_text:
+            line_count = preview_text.count("\n") + 1
+            line_h = max(20, self.preview_box.fontMetrics().lineSpacing())
+            desired_h = max(76, min(280, line_count * line_h + 26))
+            self.preview_box.setPlainText(preview_text)
+            self.preview_box.setVisible(True)
+            self.preview_box.set_preferred_height(desired_h)
+        else:
+            self.preview_box.setVisible(False)
+
+        has_selected_work = add_n > 0 or include_rem
+        self.apply_btn.setEnabled(has_selected_work)
+        self.cancel_btn.setText("Cancel")
+        self._fit_size()
+
+    def _on_skip_clicked(self) -> None:
+        if self._busy:
+            return
+        self._on_skip()
+        self._closed = True
+        self.reject()
+
+    def _on_unlink_clicked(self) -> None:
+        if self._busy or self._on_unlink is None:
+            return
+        fallback_name = (
+            f"Jiten Study Deck #{self._link.study_deck_id}"
+            if self._link.is_study_deck
+            else f"Jiten Deck #{self._link.jiten_deck_id}"
+        )
+        deck_name = self._link.anki_deck_name or fallback_name
+        if self._link.is_study_deck:
+            detail = "Manual updates from this Jiten study deck will no longer appear in the deck menu. "
+        elif self._coverage_enabled:
+            detail = "It will be removed from Jiten Coverage (In Anki) and deck update checks. "
+        else:
+            detail = "Deck update checks will stop for this deck. "
+        confirm = QDialog(self)
+        confirm.setWindowTitle("Unlink deck from Jiten")
+        confirm.setMinimumWidth(380)
+        c_layout = QVBoxLayout(confirm)
+        c_layout.setContentsMargins(16, 14, 16, 14)
+        c_layout.setSpacing(12)
+        c_layout.addWidget(
+            _wrap(
+                f'Unlink "{deck_name}" from Jiten?\n\n'
+                f"{detail}"
+                "Your Anki deck and cards will not be deleted."
+            )
+        )
+        c_btns = QHBoxLayout()
+        c_btns.setSpacing(8)
+        c_btns.addStretch(1)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setDefault(True)
+        cancel_btn.clicked.connect(confirm.reject)
+        unlink_btn = QPushButton("Unlink")
+        unlink_btn.setAutoDefault(False)
+        unlink_btn.clicked.connect(confirm.accept)
+        c_btns.addWidget(cancel_btn)
+        c_btns.addWidget(unlink_btn)
+        c_layout.addLayout(c_btns)
+        fit_dialog_height(confirm, min_width=380)
+        cancel_btn.setFocus()
+        accepted_code = _enum(QDialog, "DialogCode", "Accepted")
+        res = confirm.exec() if hasattr(confirm, "exec") else confirm.exec_()
+        if res != accepted_code:
+            return
+        ok, message = self._on_unlink()
+        if not ok:
+            self.status_label.setText(message)
+            return
+        self._closed = True
+        self.reject()
+
+    def _on_apply_clicked(self) -> None:
+        if self._busy or self._plan is None or self._active_payload is None:
+            return
+        self._busy = True
+        self.apply_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.unlink_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
+        self.check_btn.setEnabled(False)
+        self.remove_check.setEnabled(False)
+        self.status_label.setText("Applying deck update…")
+
+        remove_unstudied = bool(self._plan.to_remove and self.remove_check.isChecked())
+
+        def done(result: DeckUpdateResult | None, error: Exception | None) -> None:
+            if self._closed:
+                return
+            try:
+                self._busy = False
+                self.cancel_btn.setEnabled(True)
+                self.unlink_btn.setEnabled(True)
+                self.check_btn.setEnabled(True)
+                self.remove_check.setEnabled(True)
+                if error is not None:
+                    self.apply_btn.setEnabled(True)
+                    self.skip_btn.setEnabled(True)
+                    self.status_label.setText(f"Update failed: {error}")
+                    return
+                self._closed = True
+                self.accept()
+            except RuntimeError:
+                pass
+
+        self._on_apply(self._plan, remove_unstudied, self._active_payload, done)
+
+
+class UpdateAllDecksDialog(QDialog):
+    """Single preview dialog for checking and updating multiple linked Jiten decks at once."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        deck_count: int,
+        default_remove_unstudied: bool,
+        on_check_all: Callable[
+            [
+                Callable[[str], None],
+                Callable[[list[tuple[ImportedDeckLink, DeckUpdatePlan | None, str | None]]], None],
+            ],
+            None,
+        ],
+        on_apply_all: Callable[
+            [
+                list[tuple[ImportedDeckLink, DeckUpdatePlan]],
+                bool,
+                Callable[[str | None, Exception | None], None],
+            ],
+            None,
+        ],
+        on_skip_all: Callable[[], None],
+        on_set_remove_pref: Callable[[bool], None],
+    ):
+        super().__init__(parent)
+        self._on_check_all = on_check_all
+        self._on_apply_all = on_apply_all
+        self._on_skip_all = on_skip_all
+        self._on_set_remove_pref = on_set_remove_pref
+        self._plans_by_deck: dict[int, tuple[ImportedDeckLink, DeckUpdatePlan]] = {}
+        self._busy = False
+        self._closed = False
+
+        self.setAttribute(_DELETE_ON_CLOSE, True)
+        self.setWindowTitle("Update linked Jiten decks")
+        self.setMinimumWidth(600)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        noun = "deck" if deck_count == 1 else "decks"
+        heading = _wrap(f"Update {deck_count} linked Jiten {noun}")
+        hfont = heading.font()
+        hfont.setBold(True)
+        hfont.setPointSize(hfont.pointSize() + 1)
+        heading.setFont(hfont)
+        layout.addWidget(heading)
+
+        self.status_label = _wrap("Checking linked decks on Jiten…")
+        layout.addWidget(self.status_label)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(200)
+        self.list_widget.itemChanged.connect(self._sync_selection_state)
+        layout.addWidget(self.list_widget, 1)
+
+        self.remove_check = QCheckBox("")
+        self.remove_check.setChecked(bool(default_remove_unstudied))
+        self.remove_check.setToolTip(
+            "Only removes untouched new cards originally imported from Jiten. "
+            "This can include words excluded by your import filters. "
+            "You can undo this change in Anki."
+        )
+        self.remove_check.setVisible(False)
+        self.remove_check.toggled.connect(self._on_remove_toggled)
+        layout.addWidget(self.remove_check)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.skip_all_btn = QPushButton("Skip all")
+        self.skip_all_btn.setToolTip("Dismiss update notices for all of these decks until Jiten changes them again.")
+        self.skip_all_btn.clicked.connect(self._on_skip_all_clicked)
+        btn_row.addWidget(self.skip_all_btn)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.apply_btn = QPushButton("Update selected")
+        self.apply_btn.setDefault(True)
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._on_apply_clicked)
+        btn_row.addWidget(self.apply_btn)
+        layout.addLayout(btn_row)
+
+        self.resize(620, 420)
+        self._start_check()
+
+    def closeEvent(self, event: Any) -> None:
+        self._closed = True
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._closed = True
+        super().reject()
+
+    def _on_remove_toggled(self, _checked: bool) -> None:
+        self._sync_selection_state()
+
+    def _start_check(self) -> None:
+        self._busy = True
+        self.apply_btn.setEnabled(False)
+        self.skip_all_btn.setEnabled(False)
+        self.list_widget.clear()
+        self._plans_by_deck.clear()
+
+        def on_progress(text: str) -> None:
+            if self._closed:
+                return
+            try:
+                self.status_label.setText(text)
+            except RuntimeError:
+                pass
+
+        def on_done(results: list[tuple[ImportedDeckLink, DeckUpdatePlan | None, str | None]]) -> None:
+            if self._closed:
+                return
+            try:
+                self._busy = False
+                self.skip_all_btn.setEnabled(True)
+                self._populate(results)
+            except RuntimeError:
+                pass
+
+        self._on_check_all(on_progress, on_done)
+
+    def _format_deck_row_text(self, link: ImportedDeckLink, plan: DeckUpdatePlan, include_rem: bool) -> str:
+        name = link.anki_deck_name or f"Jiten Deck #{link.jiten_deck_id}"
+        parts: list[str] = []
+        if plan.to_add:
+            parts.append(f"+{len(plan.to_add):,} new")
+        if include_rem and plan.to_remove:
+            parts.append(f"-{len(plan.to_remove):,} untouched")
+        if not parts:
+            return f"{name}  (no changes selected)"
+        return f"{name}  ({', '.join(parts)})"
+
+    def _populate(self, results: list[tuple[ImportedDeckLink, DeckUpdatePlan | None, str | None]]) -> None:
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        self._plans_by_deck.clear()
+
+        actionable = 0
+        failed = 0
+        include_rem = bool(self.remove_check.isChecked())
+        for link, plan, err in results:
+            name = link.anki_deck_name or f"Jiten Deck #{link.jiten_deck_id}"
+            item = QListWidgetItem()
+            if err is not None:
+                item.setText(f"{name}  (failed: {err})")
+                item.setFlags(item.flags() & ~_ITEM_IS_ENABLED)
+                failed += 1
+            elif plan is None or not plan.has_changes:
+                item.setText(f"{name}  (already up to date)")
+                item.setFlags(item.flags() & ~_ITEM_IS_ENABLED)
+            else:
+                item.setText(self._format_deck_row_text(link, plan, include_rem))
+                item.setFlags(item.flags() | _ITEM_IS_CHECKABLE | _ITEM_IS_ENABLED)
+                item.setCheckState(_CHECKED)
+                item.setData(_USER_ROLE, int(link.anki_deck_id))
+                self._plans_by_deck[int(link.anki_deck_id)] = (link, plan)
+                actionable += 1
+            self.list_widget.addItem(item)
+
+        self.list_widget.blockSignals(False)
+        if actionable == 0:
+            if failed == 0:
+                self.status_label.setText("All decks are up to date.")
+            elif failed >= len(results):
+                self.status_label.setText("Couldn't check any decks for updates.")
+            else:
+                noun = "deck" if failed == 1 else "decks"
+                self.status_label.setText(f"No updates found. {failed:,} {noun} couldn't be checked.")
+            self.skip_all_btn.setVisible(False)
+            self.cancel_btn.setText("Close")
+        self._sync_selection_state()
+
+    def _on_skip_all_clicked(self) -> None:
+        if self._busy:
+            return
+        self._on_skip_all()
+        self._closed = True
+        self.reject()
+
+    def _selected_entries(self) -> list[tuple[ImportedDeckLink, DeckUpdatePlan]]:
+        chosen: list[tuple[ImportedDeckLink, DeckUpdatePlan]] = []
+        for idx in range(self.list_widget.count()):
+            item = self.list_widget.item(idx)
+            if item is None or item.checkState() != _CHECKED:
+                continue
+            did = item.data(_USER_ROLE)
+            if did in self._plans_by_deck:
+                chosen.append(self._plans_by_deck[did])
+        return chosen
+
+    def _sync_selection_state(self, _item: Any = None) -> None:
+        if self._busy:
+            return
+        include_rem_flag = bool(self.remove_check.isChecked())
+        self.list_widget.blockSignals(True)
+        for idx in range(self.list_widget.count()):
+            item = self.list_widget.item(idx)
+            if item is None:
+                continue
+            did = item.data(_USER_ROLE)
+            if did in self._plans_by_deck:
+                link, plan = self._plans_by_deck[did]
+                item.setText(self._format_deck_row_text(link, plan, include_rem_flag))
+        self.list_widget.blockSignals(False)
+
+        selected = self._selected_entries()
+        total_add = sum(len(plan.to_add) for _, plan in selected)
+        total_rem = sum(len(plan.to_remove) for _, plan in selected)
+        include_rem = bool(total_rem and include_rem_flag)
+
+        if total_rem:
+            noun = "untouched new card" if total_rem == 1 else "untouched new cards"
+            self.remove_check.setText(f"Remove {total_rem:,} {noun} no longer included by Jiten")
+            self.remove_check.setVisible(True)
+        else:
+            self.remove_check.setVisible(False)
+
+        if self._plans_by_deck:
+            parts: list[str] = []
+            if total_add:
+                noun = "new card" if total_add == 1 else "new cards"
+                parts.append(f"{total_add:,} {noun} to add")
+            if include_rem:
+                noun = "untouched new card" if total_rem == 1 else "untouched new cards"
+                parts.append(f"{total_rem:,} {noun} to remove")
+            if parts:
+                deck_word = "deck" if len(selected) == 1 else "decks"
+                self.status_label.setText(f"{len(selected)} {deck_word} selected: {' · '.join(parts)}")
+            else:
+                self.status_label.setText("Select at least one deck with changes to update.")
+
+        can_apply = bool(selected) and (total_add > 0 or include_rem)
+        self.apply_btn.setEnabled(can_apply)
+        if selected:
+            deck_word = "deck" if len(selected) == 1 else "decks"
+            self.apply_btn.setText(f"Update {len(selected)} {deck_word}")
+        else:
+            self.apply_btn.setText("Update selected")
+
+    def _on_apply_clicked(self) -> None:
+        if self._busy:
+            return
+        selected = self._selected_entries()
+        if not selected:
+            return
+        remove_unstudied = bool(self.remove_check.isVisible() and self.remove_check.isChecked())
+        self._busy = True
+        self.apply_btn.setEnabled(False)
+        self.skip_all_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
+        self.remove_check.setEnabled(False)
+        self.list_widget.setEnabled(False)
+        deck_word = "deck" if len(selected) == 1 else "decks"
+        self.status_label.setText(f"Updating {len(selected)} {deck_word}…")
+
+        def done(_summary: str | None, error: Exception | None) -> None:
+            if self._closed:
+                return
+            try:
+                self._busy = False
+                self.cancel_btn.setEnabled(True)
+                self.skip_all_btn.setEnabled(True)
+                self.remove_check.setEnabled(True)
+                self.list_widget.setEnabled(True)
+                if error is not None:
+                    self.apply_btn.setEnabled(True)
+                    self.status_label.setText(f"Update failed: {error}")
+                    return
+                self._closed = True
+                self.accept()
+            except RuntimeError:
+                pass
+
+        self._on_apply_all(selected, remove_unstudied, done)

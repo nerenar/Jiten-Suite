@@ -1,43 +1,49 @@
-# Jiten Sync for Anki
+# Jiten Suite for Anki
 
-An Anki add-on that automatically sends your Anki reviews to [jiten.moe](https://jiten.moe) so your known words, coverage, and review history stay up to date.
+Anki addon for [jiten.moe](https://jiten.moe): deck importing, coverage tracking, card info, deck tools, and one way review sync. Every feature can be toggled independently.
 
-## Install
+[Install from AnkiWeb](https://ankiweb.net/shared/info/1125348728) · Code `1125348728` · Anki 23.10+
 
-Requires Anki 23.10 or newer.
+<p align="center">
+  <a href="docs/screenshots/coverage.png"><img src="docs/screenshots/coverage.png" width="600" alt="Jiten Coverage panel on Anki's deck screen"></a>
+</p>
 
-Install from [AnkiWeb](https://ankiweb.net/shared/info/1125348728): in Anki, go to Tools → Add-ons → Get Add-ons…, enter `1125348728`, and restart Anki.
+## Setup
 
-## Quick start
+In Anki, go to Tools → Add-ons → Get Add-ons…, enter `1125348728`, and restart.
 
-1. Get an API key at [jiten.moe](https://jiten.moe/settings) under Settings → Advanced → API Key.
-2. Click **Jiten Sync** in Anki's top bar (or Tools → Jiten Sync…), paste your API key, and click **Add deck…** to pick which decks and fields to sync.
-3. Click **Sync to Jiten now**, check the preview (you can download a backup there), and confirm. After that, syncing runs automatically in the background.
+Deck importing, Card Info on Jiten decks, and frequency sorting work without an account. For Sync, Coverage, your Jiten lists, and suspending known cards, add a free API key from [jiten.moe/settings](https://jiten.moe/settings) (Advanced → API Key). Configure features and synced decks anytime in Tools → Jiten → Settings.
 
 ## Features
 
-- Syncs changed cards automatically after you finish reviewing, after AnkiWeb syncs, and when Anki opens.
-- Shows a preview before your first sync, or whenever you add a deck or change a field mapping.
-- Automatically backs up your Jiten vocab on a configurable schedule, and lets you download a backup anytime.
-- Cleans word and reading fields from common Japanese deck formats (HTML, inline furigana like `食[た]べる`, HTML `<ruby>`, parenthetical readings, sound/TTS tags, pitch markers/graphs, and multi-readings like `なに・なん`).
+### Coverage
+See your known word total and your coverage of decks in Anki and on your Jiten lists.
 
-## Good to know
+### Deck Importer
+Browse and import from Jiten's catalog, your Jiten lists, and study decks inside Anki.
 
-- Syncing is one-way (Anki → Jiten) and never modifies your Anki collection.
-- If a card's newest review is in Anki, Jiten takes Anki's schedule, including for words marked Mastered, Blacklisted, or Suspended on Jiten.
-- If multiple notes match the same Jiten word across your decks, only the most-reviewed one is synced so histories do not mix. Removing a retired deck from your synced decks or suspending an old duplicate lets your active card take over.
-- Not synced: new cards, suspended cards, cram answers (filtered decks with rescheduling off), Anki-only reschedules with no review, and undos made after a review was already synced.
-- If a note type has multiple cards (such as recognition and production), only the card you pick in deck settings is synced.
-- Settings, decks, and backups are stored separately per Anki profile.
-- If your Word field already contains furigana (like `食[た]べる`), you can pick that same field for Reading too.
-- If you used Jiten's web AnkiConnect import before, set "Parse conjugated words" the same way here so words resolve to the same Jiten entries.
+<p align="center">
+  <a href="docs/screenshots/deck-importer.png"><img src="docs/screenshots/deck-importer.png" width="780" alt="Jiten Deck Importer dialog"></a>
+</p>
 
-## Restoring a backup
+### Card Info
+Adds a Jiten Info bar on the back of Japanese cards. Click to load word status, customizable frequency ranks, example sentences, and TTS audio.
 
-Auto-backups are saved in the add-on's backup folder (click **Open folder** in Tools → Jiten Sync…), or use **Download backup…** anytime.
+<p align="center">
+  <a href="docs/screenshots/card-info.png"><img src="docs/screenshots/card-info.png" width="600" alt="Jiten Card Info expanded on the back of a card"></a>
+</p>
 
-To restore one, open [Jiten](https://jiten.moe/settings/vocabulary?option=complete-vocabulary) → Import → Complete Backup → check "Overwrite existing cards" → select your `.json` file.
+### Deck Tools
+- Suspend known cards: preview and suspend unreviewed new cards already known on Jiten, with undo and revert.
+- Reorder new cards by frequency: sort new cards by global, media type, or custom frequency list.
 
-## License
+### Sync
+Keeps Jiten up to date with your Anki reviews, and automatically backs up your Jiten vocabulary.
 
-Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
+## Backups
+
+Restore a backup at [jiten.moe](https://jiten.moe/settings/vocabulary?option=complete-vocabulary) (check "Overwrite existing cards").
+
+---
+
+[Changelog](CHANGELOG.md) · [AGPL-3.0-or-later](LICENSE)

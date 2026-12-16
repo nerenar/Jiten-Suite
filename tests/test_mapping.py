@@ -3,8 +3,8 @@ import time
 import unittest
 from datetime import datetime, timezone
 
-from jiten_sync import mapping
-from jiten_sync.mapping import CardRow, RevlogRow
+from jiten_suite.sync import mapping
+from jiten_suite.sync.mapping import CardRow, RevlogRow
 
 DAY = 86_400
 TODAY = 1000
@@ -235,12 +235,29 @@ class PayloadTests(unittest.TestCase):
         c = card(type=2, queue=2, due=42, odue=0, odid=999)
         self.assertEqual(mapping.due_epoch(c, today=0, day_start=DAY_START), DAY_START)
 
+    def test_build_payload_includes_valid_embedded_ids_only(self):
+        with_id = mapping.build_payload(card(), "はし", "はし", [], None, TODAY, DAY_START, word_id=1001, reading_index=1)
+        self.assertEqual(with_id["Card"]["WordId"], 1001)
+        self.assertEqual(with_id["Card"]["ReadingIndex"], 1)
+
+        without_id = mapping.build_payload(card(), "猫", "ねこ", [], None, TODAY, DAY_START)
+        self.assertNotIn("WordId", without_id["Card"])
+        self.assertNotIn("ReadingIndex", without_id["Card"])
+
+        bad_id = mapping.build_payload(card(), "猫", "ねこ", [], None, TODAY, DAY_START, word_id=0, reading_index=0)
+        self.assertNotIn("WordId", bad_id["Card"])
+        bad_idx = mapping.build_payload(card(), "猫", "ねこ", [], None, TODAY, DAY_START, word_id=10, reading_index=256)
+        self.assertNotIn("WordId", bad_idx["Card"])
+
 
 class DedupeTests(unittest.TestCase):
-    def entry(self, card_id, word, last_review, reading=""):
+    def entry(self, card_id, word, last_review, reading="", word_id=None, reading_index=None):
         c = {"Word": word, "LastReview": last_review}
         if reading:
             c["Reading"] = reading
+        if word_id is not None and reading_index is not None:
+            c["WordId"] = word_id
+            c["ReadingIndex"] = reading_index
         return card_id, {"Card": c, "ReviewLogs": []}
 
     def test_keeps_most_recently_reviewed(self):
@@ -258,6 +275,23 @@ class DedupeTests(unittest.TestCase):
             self.entry(2, "日", "2024-01-01T00:00:00.000Z", "にち"),
         ])
         self.assertEqual(len(kept), 2)
+        self.assertEqual(folded, {})
+
+    def test_homographs_with_different_embedded_ids_stay_separate(self):
+        kept, folded = mapping.dedupe_payloads([
+            self.entry(1, "はし", "2024-01-01T00:00:00.000Z", "はし", word_id=1001, reading_index=1),
+            self.entry(2, "はし", "2025-01-01T00:00:00.000Z", "はし", word_id=1002, reading_index=2),
+            self.entry(3, "はし", "2026-01-01T00:00:00.000Z", "はし", word_id=1001, reading_index=1),
+        ])
+        self.assertEqual(sorted(cid for cid, _ in kept), [2, 3])
+        self.assertEqual(folded, {3: [1]})
+
+    def test_differently_edited_cards_sharing_stale_embedded_id_stay_separate(self):
+        kept, folded = mapping.dedupe_payloads([
+            self.entry(1, "橋", "2024-01-01T00:00:00.000Z", "はし", word_id=1001, reading_index=0),
+            self.entry(2, "猫", "2025-01-01T00:00:00.000Z", "ねこ", word_id=1001, reading_index=0),
+        ])
+        self.assertEqual(sorted(cid for cid, _ in kept), [1, 2])
         self.assertEqual(folded, {})
 
 

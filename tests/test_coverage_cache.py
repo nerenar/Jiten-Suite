@@ -1,0 +1,433 @@
+"""Tests for Coverage cache persistence, daily/weekly deltas, shared CoverCache, and SessionCache."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from jiten_suite.client import KnownWordAmounts, MediaDeck
+from jiten_suite.coverage.cache import CacheStore, ProfileCache
+from jiten_suite.covers import CoverCache
+from jiten_suite.importer.cache import SessionCache
+
+
+class CoverageAndSharedCacheTests(unittest.TestCase):
+    def test_store_roundtrip_and_account_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CacheStore(tmp)
+            cache = ProfileCache(account_key_id="acct_1")
+            deck = MediaDeck(deck_id=10, media_type=1, original_title="Test", coverage=80.0, young_coverage=5.0)
+            known = KnownWordAmounts(young=100, mature=1000, mastered=200)
+
+            cache.update_from_fetch(
+                tab="ongoing",
+                decks=[deck],
+                total_items=1,
+                sort_by="totalCoverage",
+                known_words=known,
+                fetched_at="2026-12-12T10:00:00Z",
+                today="2026-12-12",
+            )
+            store.save("Main Profile", cache)
+
+            loaded = store.load("Main Profile", "acct_1")
+            self.assertEqual(len(loaded.tabs["ongoing"].decks), 1)
+            self.assertEqual(loaded.known_words.total_known, 1300)
+
+            other_profile = store.load("Other Profile", "acct_1")
+            self.assertEqual(other_profile.tabs, {})
+            other_account = store.load("Main Profile", "acct_2")
+            self.assertEqual(other_account.tabs, {})
+
+    def test_daily_delta_same_day_and_next_day_rollover(self) -> None:
+        cache = ProfileCache(account_key_id="acct_1")
+        d1 = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.0, young_coverage=5.0)
+        k1 = KnownWordAmounts(young=100, mature=900, mastered=0)
+
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d1],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=k1,
+            fetched_at="2026-12-11T20:00:00Z",
+            today="2026-12-11",
+        )
+        self.assertEqual(cache.deck_delta(d1, today="2026-12-11"), 0.0)
+        self.assertEqual(cache.known_delta(today="2026-12-11"), 0)
+
+        d2 = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.2, young_coverage=5.2)
+        k2 = KnownWordAmounts(young=112, mature=900, mastered=0)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d2],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=k2,
+            fetched_at="2026-12-11T22:00:00Z",
+            today="2026-12-11",
+        )
+        self.assertAlmostEqual(cache.deck_delta(d2, today="2026-12-11") or 0.0, 0.4)
+        self.assertEqual(cache.known_delta(today="2026-12-11"), 12)
+
+        d3 = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.5, young_coverage=5.4)
+        k3 = KnownWordAmounts(young=115, mature=905, mastered=0)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d3],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=k3,
+            fetched_at="2026-12-12T09:00:00Z",
+            today="2026-12-12",
+        )
+        self.assertAlmostEqual(cache.deck_delta(d3, today="2026-12-12") or 0.0, 0.5)
+        self.assertEqual(cache.known_delta(today="2026-12-12"), 8)
+        self.assertAlmostEqual(cache.deck_week_delta(d3, today="2026-12-12") or 0.0, 0.9)
+        self.assertEqual(cache.known_week_delta(today="2026-12-12"), 20)
+
+    def test_word_deletions_rebase_baselines_without_debt(self) -> None:
+        cache = ProfileCache(account_key_id="acct_1")
+        # Day 1: start at 5000 known, 80.0% coverage, then learn 40 words (+0.6%).
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.0)],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=5000),
+            fetched_at="2026-12-11T10:00:00Z",
+            today="2026-12-11",
+        )
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.6)],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=5040),
+            fetched_at="2026-12-11T20:00:00Z",
+            today="2026-12-11",
+        )
+        # Day 2: study 20 words, then delete 1000 words on Jiten, then study 30 more words.
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.9)],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=5060),
+            fetched_at="2026-12-12T09:00:00Z",
+            today="2026-12-12",
+        )
+        d_after_delete = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=72.9)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d_after_delete],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=4060),
+            fetched_at="2026-12-12T12:00:00Z",
+            today="2026-12-12",
+        )
+        # Prior gains are preserved and no negative debt is introduced.
+        self.assertEqual(cache.known_delta(today="2026-12-12"), 20)
+        self.assertEqual(cache.known_week_delta(today="2026-12-12"), 60)
+        self.assertAlmostEqual(cache.deck_delta(d_after_delete, today="2026-12-12") or 0.0, 0.3)
+        self.assertAlmostEqual(cache.deck_week_delta(d_after_delete, today="2026-12-12") or 0.0, 0.9)
+
+        d_after_study = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=73.3)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d_after_study],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=4090),
+            fetched_at="2026-12-12T15:00:00Z",
+            today="2026-12-12",
+        )
+        self.assertEqual(cache.known_delta(today="2026-12-12"), 50)
+        self.assertEqual(cache.known_week_delta(today="2026-12-12"), 90)
+        self.assertAlmostEqual(cache.deck_delta(d_after_study, today="2026-12-12") or 0.0, 0.7)
+        self.assertAlmostEqual(cache.deck_week_delta(d_after_study, today="2026-12-12") or 0.0, 1.3)
+
+    def test_rebase_never_drives_baselines_negative(self) -> None:
+        cache = ProfileCache(account_key_id="acct_1")
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=10.0)],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=100),
+            today="2026-12-06",
+        )
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=45.0)],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=2100),
+            today="2026-12-11",
+        )
+        d_dropped = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=20.0)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d_dropped],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(mature=600),
+            today="2026-12-12",
+        )
+        self.assertGreaterEqual(cache.history["2026-12-06"].known_total or 0, 0)
+        self.assertGreaterEqual(cache.history["2026-12-06"].decks["1"], 0.0)
+        self.assertLessEqual(cache.known_week_delta(today="2026-12-12") or 0, 600)
+        self.assertLessEqual(cache.deck_week_delta(d_dropped, today="2026-12-12") or 0.0, 20.0)
+
+    def test_append_page_deduplicates_and_tracks_has_more(self) -> None:
+        cache = ProfileCache(account_key_id="a")
+        p1 = [MediaDeck(deck_id=1, media_type=1, original_title="One")]
+        p2 = [
+            MediaDeck(deck_id=1, media_type=1, original_title="One"),
+            MediaDeck(deck_id=2, media_type=4, original_title="Two"),
+        ]
+        cache.update_from_fetch(
+            tab="planning",
+            decks=p1,
+            total_items=3,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-12T10:00:00Z",
+            today="2026-12-12",
+        )
+        self.assertTrue(cache.tabs["planning"].has_more)
+
+        added = cache.append_page(tab="planning", decks=p2, total_items=3, sort_by="totalCoverage", today="2026-12-12")
+        self.assertEqual(added, 1)
+        self.assertEqual([d.deck_id for d in cache.tabs["planning"].decks], [1, 2])
+        self.assertEqual(cache.tabs["planning"].fetched_at, "2026-12-12T10:00:00Z")
+        self.assertTrue(cache.tabs["planning"].has_more)
+
+        p3 = [MediaDeck(deck_id=3, media_type=9, original_title="Three")]
+        cache.append_page(tab="planning", decks=p3, total_items=3, sort_by="totalCoverage", today="2026-12-12")
+        self.assertFalse(cache.tabs["planning"].has_more)
+
+    def test_staleness_checks(self) -> None:
+        cache = ProfileCache(account_key_id="a")
+        self.assertTrue(cache.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=15, now=1000.0))
+
+        deck = MediaDeck(deck_id=1, media_type=1, original_title="A")
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[deck],
+            total_items=1,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-12T10:00:00Z",
+            today="2026-12-12",
+        )
+        ts_exact = 1797069600.0
+        self.assertFalse(cache.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=15, now=ts_exact + 60))
+        self.assertTrue(cache.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=15, now=ts_exact + 901))
+        self.assertTrue(cache.is_tab_stale("ongoing", sort_by="difficulty", max_age_minutes=15, now=ts_exact + 60))
+        self.assertFalse(cache.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=0, now=ts_exact + 99999))
+        self.assertTrue(cache.is_known_stale(max_age_minutes=15, now=ts_exact + 60))
+
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[deck],
+            total_items=1,
+            sort_by="totalCoverage",
+            known_words=KnownWordAmounts(young=1, mature=2, mastered=3),
+            fetched_at="2026-12-12T10:00:00Z",
+            today="2026-12-12",
+        )
+        self.assertFalse(cache.is_known_stale(max_age_minutes=15, now=ts_exact + 60))
+        self.assertTrue(cache.is_known_stale(max_age_minutes=15, now=ts_exact + 901))
+
+    def test_shared_cover_cache_bytes_data_uri_and_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = CoverCache(tmp, max_files=2)
+            u1 = "https://cdn.jiten.moe/1.jpg?width=160"
+            u2 = "https://cdn.jiten.moe/2.png?width=160"
+            u3 = "https://cdn.jiten.moe/3.webp?width=160"
+
+            covers.put(u1, b"img1", "image/jpeg")
+            self.assertEqual(covers.get_bytes(u1), b"img1")
+            uri1 = covers.get_data_uri(u1)
+            self.assertIsNotNone(uri1)
+            self.assertTrue((uri1 or "").startswith("data:image/jpeg;base64,"))
+
+            # Unsupported MIME is ignored.
+            covers.put("https://cdn.jiten.moe/x.svg", b"<svg/>", "image/svg+xml")
+            self.assertIsNone(covers.get_bytes("https://cdn.jiten.moe/x.svg"))
+
+            covers.put(u2, b"img2", "image/png")
+            files = sorted(os.listdir(tmp))
+            for i, name in enumerate(files):
+                os.utime(os.path.join(tmp, name), (1000 + i, 1000 + i))
+
+            covers.put(u3, b"img3", "image/webp")
+            self.assertEqual(len(os.listdir(tmp)), 2)
+            self.assertTrue(covers.has(u3))
+
+            removed = covers.clear()
+            self.assertEqual(removed, 2)
+            self.assertEqual(os.listdir(tmp), [])
+            self.assertEqual(covers.clear(), 0)
+
+    def test_clear_history_keeps_cached_decks(self) -> None:
+        cache = ProfileCache(account_key_id="a")
+        d = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.0)
+        cache.update_from_fetch(tab="ongoing", decks=[d], total_items=1, sort_by="totalCoverage", today="2026-12-12")
+        self.assertTrue(cache.history)
+        cache.clear_history()
+        self.assertEqual(cache.history, {})
+        self.assertEqual(len(cache.tabs["ongoing"].decks), 1)
+
+    def test_session_cache_ttl_and_lru(self) -> None:
+        cache = SessionCache(max_entries=2, ttl_seconds=10.0)
+        cache.set("a", 1, now=100.0)
+        cache.set("b", 2, now=101.0)
+        self.assertEqual(cache.get("a", now=105.0), (True, 1))
+        cache.set("c", 3, now=106.0)
+        self.assertEqual(cache.get("b", now=106.0), (False, None))
+        self.assertEqual(cache.get("a", now=106.0), (True, 1))
+        self.assertEqual(cache.get("a", now=111.0), (False, None))
+
+    def test_imported_deck_store_tracks_live_decks_and_prunes_deleted(self) -> None:
+        from types import SimpleNamespace
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(tmp)
+            store.record("User 1", ImportedDeckLink(anki_deck_id=10, jiten_deck_id=100, anki_deck_name="Deck A"))
+            store.record("User 1", ImportedDeckLink(anki_deck_id=20, jiten_deck_id=200, anki_deck_name="Deck B"))
+
+            # Deck 10 was renamed, deck 20 was deleted from Anki.
+            fake_col = SimpleNamespace(
+                decks=SimpleNamespace(
+                    get=lambda did, default=False: {"id": 10, "name": "Jiten::Deck A"} if did == 10 else default
+                )
+            )
+            live = store.live_links("User 1", fake_col)
+            self.assertEqual(len(live), 1)
+            self.assertEqual(live[0].anki_deck_id, 10)
+            self.assertEqual(live[0].anki_deck_name, "Jiten::Deck A")
+            # Pruned deck stays gone on reload.
+            self.assertEqual([item.anki_deck_id for item in store.load("User 1")], [10])
+
+    def test_in_anki_tab_resolution_subdeck_merge_and_sorting(self) -> None:
+        from jiten_suite.coverage.controller import (
+            merge_parent_into_subdeck,
+            resolve_active_tab,
+            sort_in_anki_decks,
+            visible_tabs_for,
+        )
+        from jiten_suite.settings import CoverageSettings, Settings
+
+        default_settings = Settings()
+        self.assertEqual(resolve_active_tab(default_settings, None, has_in_anki=False), "ongoing")
+        self.assertEqual(resolve_active_tab(default_settings, None, has_in_anki=True), "in_anki")
+        self.assertNotIn("in_anki", visible_tabs_for(default_settings, has_in_anki=False))
+        self.assertEqual(visible_tabs_for(default_settings, has_in_anki=True)[0], "in_anki")
+
+        # User who chose Planning as default keeps Planning even when imported decks exist.
+        custom_default = Settings(coverage=CoverageSettings(default_tab="planning"))
+        self.assertEqual(resolve_active_tab(custom_default, None, has_in_anki=True), "planning")
+
+        # User who disabled In Anki never sees it even with imported decks.
+        disabled_in_anki = Settings(coverage=CoverageSettings(enabled_tabs=["ongoing", "planning"]))
+        self.assertNotIn("in_anki", visible_tabs_for(disabled_in_anki, has_in_anki=True))
+        self.assertEqual(resolve_active_tab(disabled_in_anki, None, has_in_anki=True), "ongoing")
+
+        # Subdeck merges parent title and cover cleanly.
+        parent = MediaDeck(
+            deck_id=10,
+            media_type=1,
+            original_title="葬送のフリーレン",
+            romaji_title="Sousou no Frieren",
+            english_title="Frieren",
+            cover_name="https://cdn.jiten.moe/10/cover.jpg",
+        )
+        sub = MediaDeck(deck_id=11, media_type=1, original_title="Episode 1", coverage=55.0)
+        merged = merge_parent_into_subdeck(sub, parent)
+        self.assertEqual(merged.title_for("original"), "葬送のフリーレン - Episode 1")
+        self.assertEqual(merged.title_for("english"), "Frieren - Episode 1")
+        self.assertEqual(merged.cover_name, "https://cdn.jiten.moe/10/cover.jpg")
+
+        # Client-side sorting works across all sort options.
+        d_high = MediaDeck(deck_id=1, media_type=1, original_title="Zeta", coverage=90.0, difficulty=4.0)
+        d_low = MediaDeck(deck_id=2, media_type=1, original_title="Alpha", coverage=40.0, difficulty=1.5)
+        self.assertEqual([d.deck_id for d in sort_in_anki_decks([d_low, d_high], "totalCoverage", "original")], [1, 2])
+        self.assertEqual([d.deck_id for d in sort_in_anki_decks([d_low, d_high], "title", "original")], [2, 1])
+        self.assertEqual([d.deck_id for d in sort_in_anki_decks([d_low, d_high], "difficulty", "original")], [2, 1])
+
+    def test_invalidate_other_tabs_marks_stale_and_persists(self) -> None:
+        cache = ProfileCache(account_key_id="a")
+        d = MediaDeck(deck_id=1, media_type=1, original_title="A", coverage=80.0)
+        ts = "2026-12-12T10:00:00Z"
+        cache.update_from_fetch(tab="in_anki", decks=[d], total_items=1, sort_by="totalCoverage", fetched_at=ts, today="2026-12-12")
+        cache.update_from_fetch(tab="ongoing", decks=[d], total_items=1, sort_by="totalCoverage", fetched_at=ts, today="2026-12-12")
+        cache.update_from_fetch(tab="planning", decks=[d], total_items=1, sort_by="totalCoverage", fetched_at=ts, today="2026-12-12")
+
+        cache.invalidate_other_tabs(keep_tab="in_anki")
+        reloaded = ProfileCache.from_dict(cache.to_dict())
+        # Even with max_age_minutes=0 (manual-only), invalidated tabs are stale while keep_tab stays fresh.
+        self.assertFalse(reloaded.is_tab_stale("in_anki", sort_by="totalCoverage", max_age_minutes=0))
+        self.assertTrue(reloaded.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=0))
+        self.assertTrue(reloaded.is_tab_stale("planning", sort_by="totalCoverage", max_age_minutes=0))
+        # Cached decks remain visible until the background refresh finishes.
+        self.assertEqual(len(reloaded.tabs["ongoing"].decks), 1)
+
+        # Refreshing ongoing clears its stale flag without touching planning.
+        reloaded.update_from_fetch(tab="ongoing", decks=[d], total_items=1, sort_by="totalCoverage", fetched_at=ts, today="2026-12-12")
+        self.assertFalse(reloaded.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=0))
+        self.assertTrue(reloaded.is_tab_stale("planning", sort_by="totalCoverage", max_age_minutes=0))
+
+    def test_stale_unvisited_tab_does_not_leak_fake_7d_delta(self) -> None:
+        cache = ProfileCache(account_key_id="a")
+        d_ongoing = MediaDeck(deck_id=1, media_type=1, original_title="Ongoing", coverage=80.0)
+        d_planning = MediaDeck(deck_id=2, media_type=1, original_title="Planning", coverage=60.0)
+
+        # Day 1: user opens both Ongoing and Planning.
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d_ongoing],
+            total_items=1,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-01T10:00:00Z",
+            today="2026-12-01",
+        )
+        cache.update_from_fetch(
+            tab="planning",
+            decks=[d_planning],
+            total_items=1,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-01T10:05:00Z",
+            today="2026-12-01",
+        )
+
+        # Day 10: user checks Ongoing (Planning hasn't been touched in 9 days).
+        d_ongoing_10 = MediaDeck(deck_id=1, media_type=1, original_title="Ongoing", coverage=82.0)
+        cache.update_from_fetch(
+            tab="ongoing",
+            decks=[d_ongoing_10],
+            total_items=1,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-10T10:00:00Z",
+            today="2026-12-10",
+        )
+        self.assertNotIn("2", cache.history["2026-12-10"].decks)
+
+        # Day 12: user finally opens Planning again (11 days later -> outside 7d window).
+        d_planning_12 = MediaDeck(deck_id=2, media_type=1, original_title="Planning", coverage=70.0)
+        cache.update_from_fetch(
+            tab="planning",
+            decks=[d_planning_12],
+            total_items=1,
+            sort_by="totalCoverage",
+            fetched_at="2026-12-12T10:00:00Z",
+            today="2026-12-12",
+        )
+        self.assertIsNone(cache.deck_week_delta(d_planning_12, today="2026-12-12"))
+        self.assertEqual(cache.deck_delta(d_planning_12, today="2026-12-12"), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

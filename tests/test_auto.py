@@ -2,11 +2,11 @@ import os
 import tempfile
 import unittest
 
-from jiten_sync.auto import (BACKOFF_MAX, BACKOFF_START, CATCH_UP_DELAY_MS,
+from jiten_suite.sync.auto import (BACKOFF_MAX, BACKOFF_START, CATCH_UP_DELAY_MS,
                              DEFAULT_RATE_LIMIT_PAUSE, REVIEW_END_DELAY_MS, AutoSync)
-from jiten_sync.settings import DeckSync, Settings, key_fingerprint
-from jiten_sync.snapshot import SnapshotStore
-from jiten_sync.sync import PushResult
+from jiten_suite.settings import DeckSync, Settings, key_fingerprint
+from jiten_suite.sync.snapshot import SnapshotStore
+from jiten_suite.sync.sync import PushResult
 
 
 class FakeRunner:
@@ -25,7 +25,7 @@ class AutoSyncTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.store = SnapshotStore(os.path.join(self.dir.name, "state.sqlite"))
-        self.settings = Settings(api_key="ak_one", decks=[DeckSync(deck_id=1, deck_name="Mining")])
+        self.settings = Settings(api_key="ak_one", setup_done=True, decks=[DeckSync(deck_id=1, deck_name="Mining")])
         self.runner = FakeRunner()
         self.clock = [1_000_000.0]
         self.scheduled = []
@@ -258,6 +258,33 @@ class AutoSyncTests(unittest.TestCase):
         cb = self.scheduled.pop()[1]
         self.auto.user_pushed()
         cb()
+        self.assertEqual(self.pushes(), 1)
+
+    def test_before_start_pruning_all_decks_skips_push(self):
+        def prune_all():
+            self.settings.decks = []
+
+        auto = AutoSync(
+            self.runner,
+            lambda: self.settings,
+            self.store,
+            lambda: "User 1",
+            lambda ms, fn: self.scheduled.append((ms, fn)),
+            now=lambda: self.clock[0],
+            before_start=prune_all,
+        )
+        self.assertFalse(auto.trigger())
+        self.assertEqual(self.pushes(), 0)
+
+    def test_trigger_blocked_before_setup_done(self):
+        self.settings.setup_done = False
+        self.assertFalse(self.auto.trigger())
+        self.assertEqual(self.pushes(), 0)
+        self.auto.profile_will_close()
+        self.auto.reset_for_profile()
+        self.assertFalse(self.auto.closing)
+        self.settings.setup_done = True
+        self.assertTrue(self.auto.trigger())
         self.assertEqual(self.pushes(), 1)
 
 

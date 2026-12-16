@@ -6,7 +6,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from jiten_sync.client import EXPORT_PATH, IMPORT_PATH, ME_PATH, JitenClient, JitenError
+from jiten_suite.client import EXPORT_PATH, IMPORT_PATH, ME_PATH, JitenClient, JitenError
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -23,7 +23,7 @@ class StubHandler(BaseHTTPRequestHandler):
         encoding = self.headers.get("Content-Encoding")
         decoded = gzip.decompress(raw_body) if encoding == "gzip" else raw_body
         StubHandler.requests.append({
-            "method": self.command, "path": self.path, "key": self.headers.get("X-Api-Key"),
+            "method": self.command, "path": self.path, "auth": self.headers.get("Authorization"),
             "user_agent": self.headers.get("User-Agent"),
             "content_encoding": encoding, "raw_len": len(raw_body),
             "body": json.loads(decoded) if decoded else None,
@@ -66,9 +66,9 @@ class ClientTests(unittest.TestCase):
         user = self.client.me()
         self.assertEqual((user.id, user.username), ("abc", "tester"))
         self.assertEqual(StubHandler.requests[0]["path"], ME_PATH)
-        self.assertEqual(StubHandler.requests[0]["key"], "ak_test")
-        from jiten_sync import __version__
-        self.assertEqual(StubHandler.requests[0]["user_agent"], f"JitenSync/{__version__}")
+        self.assertEqual(StubHandler.requests[0]["auth"], "ApiKey ak_test")
+        from jiten_suite import __version__
+        self.assertEqual(StubHandler.requests[0]["user_agent"], f"JitenSuite/{__version__}")
 
     def test_me_without_key_makes_no_request(self):
         with self.assertRaises(JitenError) as ctx:
@@ -82,7 +82,7 @@ class ClientTests(unittest.TestCase):
         got = self.client.export()
         self.assertEqual(got, raw)
         self.assertEqual(StubHandler.requests[0]["path"], EXPORT_PATH)
-        self.assertEqual(StubHandler.requests[0]["key"], "ak_test")
+        self.assertEqual(StubHandler.requests[0]["auth"], "ApiKey ak_test")
 
     def test_gzip_response_is_decompressed(self):
         raw = b'{"cards":[{"word":"\\u732b"}]}'
@@ -157,7 +157,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual([r["path"] for r in StubHandler.requests], [ME_PATH])  # /elsewhere never requested
 
     def test_key_only_goes_over_https_or_to_this_computer(self):
-        from jiten_sync.client import JitenClient, address_problem
+        from jiten_suite.client import JitenClient, address_problem
         self.assertIsNone(address_problem("https://api.jiten.moe"))
         self.assertIsNone(address_problem("http://localhost:5000"))
         self.assertIsNone(address_problem("http://127.0.0.1:5000"))
@@ -234,7 +234,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(ctx.exception.kind, "server")
 
     def test_address_problem_rejects_query_fragment_userinfo_and_bad_port(self):
-        from jiten_sync.client import address_problem
+        from jiten_suite.client import address_problem
         for bad in (
             "https://api.jiten.moe?foo=1",
             "https://api.jiten.moe#frag",
@@ -242,6 +242,26 @@ class ClientTests(unittest.TestCase):
             "https://api.jiten.moe:99999",
         ):
             self.assertIsNotNone(address_problem(bad), bad)
+
+    def test_cards_rejects_non_list_response(self):
+        self.respond(200, {"unexpected": True})
+        with self.assertRaises(JitenError) as ctx:
+            self.client.cards()
+        self.assertEqual(ctx.exception.kind, "server")
+
+    def test_truncated_gzip_with_max_bytes_raises_network_error(self):
+        compressed = gzip.compress(b"word,form,rank\n" * 50)
+        self.respond(200, compressed[:-8], {"Content-Encoding": "gzip"})
+        with self.assertRaises(JitenError) as ctx:
+            self.client.frequency_list_csv()
+        self.assertEqual(ctx.exception.kind, "network")
+
+    def test_html_error_body_strips_tags(self):
+        self.respond(403, b"<html><body><h1>Access Denied</h1><p>Cloudflare</p></body></html>")
+        with self.assertRaises(JitenError) as ctx:
+            self.client.me()
+        self.assertNotIn("<html>", str(ctx.exception))
+        self.assertIn("Access Denied", str(ctx.exception))
 
 
 if __name__ == "__main__":
