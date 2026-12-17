@@ -9,7 +9,7 @@ from typing import Any
 
 from ..anki_helpers import find_sync_mapping, iter_chunks, kata_to_hira, safe_deck_and_child_ids
 from ..card_info.extract import extract_word_and_reading
-from ..settings import Settings
+from ..settings import NoteTypeMapping, Settings
 
 
 @dataclass
@@ -131,6 +131,7 @@ def collect_reposition_candidates(
     settings: Settings,
     *,
     include_subdecks: bool = True,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
 ) -> tuple[str, list[RepositionCandidate]]:
     """Collects all unreviewed New cards (queue == 0, type == 0) ordered by current due position."""
     deck_obj = col.decks.get(int(deck_id), default=False) if col is not None else False
@@ -172,6 +173,22 @@ def collect_reposition_candidates(
             settings,
             deck_children_cache=deck_children_cache,
         )
+        if mapping is None:
+            fmap = (deck_field_maps or {}).get((int(did), mid_i))
+            if fmap:
+                from ..importer.field_map_ui import sync_fields_from_field_map
+
+                wf, rf, pw = sync_fields_from_field_map(fmap)
+                if wf:
+                    mapping = NoteTypeMapping(
+                        mid=mid_i,
+                        name="",
+                        word_field=wf,
+                        reading_field=rf,
+                        template_ord=0,
+                        template_name="",
+                        parse_words=pw,
+                    )
         word, reading, _parse = extract_word_and_reading(field_names_cache[mid_i], fields, mapping=mapping)
         tmpl_label = ""
         if nid_counts.get(int(nid), 0) > 1:

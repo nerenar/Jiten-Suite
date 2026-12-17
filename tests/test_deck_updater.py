@@ -384,7 +384,7 @@ class DeckUpdateLinkTests(unittest.TestCase):
             settings.importer.auto_update_linked_decks = True
             ctrl.maybe_auto_update_decks({500: updated_deck})
             self.assertEqual(bg_calls, [])
-            self.assertIn(500, ctrl._pending_auto_update)
+            self.assertIn(("media", 500), ctrl._pending_auto_update)
 
             # 3. Returning to deckBrowser drains the deferred update cleanly.
             ctrl.mw.state = "deckBrowser"
@@ -396,6 +396,78 @@ class DeckUpdateLinkTests(unittest.TestCase):
             self.assertFalse(ctrl._import_inflight)
             self.assertFalse(ctrl._auto_update_attempted)
             self.assertEqual(ctrl._pending_auto_update, {})
+
+    def test_auto_update_retries_transient_errors_and_suppresses_permanent_ones(self) -> None:
+        from jiten_suite.client import JitenError, MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import ImporterSettings, Settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(tmp)
+            store.update_link(
+                "Main",
+                ImportedDeckLink(
+                    anki_deck_id=10,
+                    jiten_deck_id=0,
+                    study_deck_id=77,
+                    study_deck_title="NHK",
+                    anki_deck_name="NHK",
+                    download_payload={"format": 1, "downloadType": 1},
+                    jiten_unique_word_count=1,
+                ),
+            )
+
+            class _FakeDecks:
+                def get(self, did: int, default: bool = False):
+                    return {"id": did, "name": "NHK"} if did == 10 else None
+
+            class _FakeCol:
+                decks = _FakeDecks()
+
+            class _FakeMw:
+                col = _FakeCol()
+                state = "deckBrowser"
+
+            settings = Settings(
+                api_key="ak_test",
+                setup_done=True,
+                importer=ImporterSettings(enabled=True, auto_update_linked_decks=True),
+            )
+            bg_callbacks = []
+            ctrl = ImporterController(
+                mw=_FakeMw(),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda fn, ok, fail: bg_callbacks.append((ok, fail)),
+                get_profile_name=lambda: "Main",
+                imported_store=store,
+            )
+            deck3 = MediaDeck(deck_id=0, study_deck_id=77, media_type=0, original_title="NHK", unique_word_count=3)
+
+            # Transient network failure clears the attempted signature so the next check retries.
+            ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
+            self.assertEqual(len(bg_callbacks), 1)
+            bg_callbacks[0][1](JitenError("network", "offline"))
+            self.assertNotIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+
+            # Retries on next check; server error also clears signature.
+            ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
+            self.assertEqual(len(bg_callbacks), 2)
+            bg_callbacks[1][1](JitenError("server", "502"))
+            self.assertNotIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+
+            # Permanent bad_request stays suppressed for the session.
+            ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
+            self.assertEqual(len(bg_callbacks), 3)
+            bg_callbacks[2][1](JitenError("bad_request", "400"))
+            self.assertIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+            ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
+            self.assertEqual(len(bg_callbacks), 3)
 
 
 @unittest.skipIf(Collection is None, "anki package not installed")
@@ -1123,6 +1195,402 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
             # Turning enable_deck_updates back on surfaces the update badge.
             settings.importer.enable_deck_updates = True
             self.assertIn(77, cov_ctrl._compute_update_labels(settings, cache, [reloaded]))
+
+    def test_study_deck_update_tracking_cache_separation_and_auto_update(self) -> None:
+        from types import SimpleNamespace
+        from jiten_suite.client import MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import CoverageSettings, ImporterSettings, Settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(tmp)
+            # Media deck #5 AND Study Deck #5 share numeric ID 5 -> must never collide.
+            media_link = ImportedDeckLink(
+                anki_deck_id=10,
+                jiten_deck_id=5,
+                anki_deck_name="Media 5",
+                download_payload={"format": 1, "downloadType": 1},
+                jiten_unique_word_count=100,
+                jiten_children_count=1,
+            )
+            study_link = ImportedDeckLink(
+                anki_deck_id=20,
+                jiten_deck_id=0,
+                anki_deck_name="NHK Deck",
+                download_payload={"format": 1, "downloadType": 1},
+                jiten_unique_word_count=12,
+                study_deck_id=5,
+                study_deck_title="NHK Deck",
+            )
+            legacy_study_link = ImportedDeckLink(
+                anki_deck_id=30,
+                jiten_deck_id=0,
+                anki_deck_name="Legacy List",
+                download_payload={"format": 1, "downloadType": 1},
+                jiten_unique_word_count=0,
+                study_deck_id=9,
+                study_deck_title="Legacy List",
+            )
+            store.record("Main", media_link)
+            store.record("Main", study_link)
+            store.record("Main", legacy_study_link)
+
+            # Persistence round-trip preserves Study Deck baseline, ignore, and separate caches.
+            reloaded_study = store.find_by_study_deck("Main", 5)
+            self.assertIsNotNone(reloaded_study)
+            self.assertEqual(reloaded_study.jiten_unique_word_count, 12)
+            self.assertTrue(reloaded_study.has_update(15, 0))
+            self.assertEqual(reloaded_study.update_change_label(15, 0), "+3 words")
+            self.assertFalse(reloaded_study.has_update(12, 0))
+            self.assertTrue(legacy_study_link.needs_study_baseline)
+            self.assertFalse(legacy_study_link.has_update(5, 0))
+
+            store.save_update_cache("Main", 1000.0, {5: (100, 1)})
+            store.save_study_update_cache("Main", 2000.0, {5: 15, 9: 4})
+            m_ts, m_counts = store.load_update_cache("Main")
+            s_ts, s_counts = store.load_study_update_cache("Main")
+            self.assertEqual((m_ts, m_counts), (1000.0, {5: (100, 1)}))
+            self.assertEqual((s_ts, s_counts), (2000.0, {5: 15, 9: 4}))
+
+            fake_col = SimpleNamespace(
+                decks=SimpleNamespace(
+                    get=lambda did, default=False: {"id": did, "name": f"D{did}"} if did in (10, 20, 30) else default
+                )
+            )
+            fake_mw = SimpleNamespace(col=fake_col, state="review")
+            settings = Settings(
+                api_key="ak_test",
+                setup_done=True,
+                coverage=CoverageSettings(enabled=True, default_tab="in_anki", enabled_tabs=["in_anki"]),
+                importer=ImporterSettings(enabled=True, enable_deck_updates=True, auto_update_linked_decks=True),
+            )
+            bg_calls: list[tuple] = []
+            ctrl = ImporterController(
+                mw=fake_mw,
+                cover_cache=CoverCache(tmp),
+                imported_store=store,
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_name=lambda: "Main",
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda fn, ok, fail: bg_calls.append((fn, ok, fail)),
+            )
+
+            # Cached study update surfaces in gear-menu indicator while media #5 is unchanged.
+            self.assertFalse(ctrl.has_cached_update_for_anki_deck(10))
+            self.assertTrue(ctrl.has_cached_update_for_anki_deck(20))
+
+            # Deferring both media #5 and study #5 while reviewing keeps both separate.
+            media_upd = MediaDeck(deck_id=5, media_type=1, original_title="Media 5", unique_word_count=120, children_deck_count=2)
+            study_upd = MediaDeck(deck_id=5, media_type=0, original_title="NHK Deck", unique_word_count=15, study_deck_id=5)
+            building_study = MediaDeck(
+                deck_id=9, media_type=0, original_title="Legacy List", unique_word_count=4, study_deck_id=9, building=True
+            )
+            ctrl.maybe_auto_update_decks({5: media_upd}, study_decks_by_id={5: study_upd, 9: building_study})
+            self.assertIn(("media", 5), ctrl._pending_auto_update)
+            self.assertIn(("study", 5), ctrl._pending_auto_update)
+            # Building Smart Deck must be skipped.
+            self.assertNotIn(("study", 9), ctrl._pending_auto_update)
+
+            # Legacy Study Deck #9 (once not building) triggers baseline auto-update.
+            ready_legacy = MediaDeck(deck_id=9, media_type=0, original_title="Legacy List", unique_word_count=4, study_deck_id=9)
+            ctrl.maybe_auto_update_decks({}, study_decks_by_id={9: ready_legacy})
+            self.assertIn(("study", 9), ctrl._pending_auto_update)
+
+            # Study deck background check runs even when Coverage In Anki handles media decks!
+            self.assertTrue(ctrl._coverage_handles_in_anki(settings))
+            bg_calls.clear()
+            ctrl.maybe_check_study_updates_in_background(force=True)
+            self.assertEqual(len(bg_calls), 1)
+
+    def test_custom_notetype_import_update_and_word_id_fallbacks(self) -> None:
+        from types import SimpleNamespace
+        from jiten_suite.card_info.controller import CardInfoController
+        from jiten_suite.deck_tools.suspend import collect_new_deck_cards
+        from jiten_suite.importer.field_map_ui import (
+            clean_field_map_for_notetype,
+            field_map_has_word,
+            sync_fields_from_field_map,
+        )
+        from jiten_suite.importer.importer import build_note_type_mapping
+        from jiten_suite.importer.updater import import_custom_notes_into_collection
+        from jiten_suite.settings import DeckSync, ImporterSettings, Settings
+        from jiten_suite.sync import collect as sync_collect
+        from jiten_suite.sync.snapshot import SnapshotStore
+
+        # Pure helper checks + settings round-trip
+        self.assertEqual(
+            clean_field_map_for_notetype({"Word": "Expression", "Gone": "MainDefinition", "Bad": "Fake"}, ["Word", "Meaning"]),
+            {"Word": "Expression"},
+        )
+        self.assertTrue(field_map_has_word({"Word": "Expression"}))
+        self.assertFalse(field_map_has_word({"Meaning": "MainDefinition"}))
+        self.assertEqual(sync_fields_from_field_map({"Word": "Expression", "Meaning": "MainDefinition"}), ("Word", "", True))
+        self.assertEqual(
+            sync_fields_from_field_map({"Word": "Expression", "Kana": "ExpressionReading"}),
+            ("Word", "Kana", False),
+        )
+        imp_cfg = ImporterSettings.from_config({"custom_note_type_maps": {"42": {"Word": "Expression", "Meaning": "MainDefinition"}}})
+        self.assertEqual(imp_cfg.to_config()["custom_note_type_maps"], {"42": {"Word": "Expression", "Meaning": "MainDefinition"}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a fake Jiten .apkg with two Lapis notes (embedded word IDs, no custom note type inside).
+            src_col = Collection(os.path.join(tmp, "src.anki2"))
+            try:
+                src_did = int(src_col.decks.id("NHK Deck"))
+                lapis = src_col.models.new("Lapis")
+                for fname in LAPIS_FIELDS:
+                    src_col.models.add_field(lapis, src_col.models.new_field(fname))
+                tmpl = src_col.models.new_template("Card 1")
+                tmpl["qfmt"], tmpl["afmt"] = "{{Expression}}", "{{MainDefinition}}"
+                src_col.models.add_template(lapis, tmpl)
+                src_col.models.add(lapis)
+                for expr, reading, wid in (("食べる", "たべる", 101), ("猫", "ねこ", 202)):
+                    n = src_col.new_note(lapis)
+                    for i, val in enumerate(_make_lapis_fields(expr, reading, word_id=wid)):
+                        n.fields[i] = val
+                    src_col.add_note(n, src_did)
+                apkg_path = os.path.join(tmp, "nhk.apkg")
+                from anki.collection import ExportAnkiPackageOptions
+                from anki.decks import DeckId
+                from anki.exporting import DeckIdLimit
+
+                src_col.export_anki_package(
+                    out_path=apkg_path,
+                    options=ExportAnkiPackageOptions(
+                        with_scheduling=False, with_deck_configs=False, with_media=False, legacy=True
+                    ),
+                    limit=DeckIdLimit(DeckId(src_did)),
+                )
+                with open(apkg_path, "rb") as handle:
+                    raw_apkg = handle.read()
+            finally:
+                src_col.close()
+
+            col = Collection(os.path.join(tmp, "dst.anki2"))
+            try:
+                # User's own custom note type (Word, Meaning, Notes — no Reading field!)
+                custom = col.models.new("NHK Custom")
+                for fname in ("Word", "Meaning", "Notes"):
+                    col.models.add_field(custom, col.models.new_field(fname))
+                t = col.models.new_template("Card 1")
+                t["qfmt"], t["afmt"] = "{{Word}}", "{{Meaning}}"
+                col.models.add_template(custom, t)
+                col.models.add(custom)
+                custom_mid = int(custom["id"])
+
+                # Pre-existing deck with one card already there ("食べる") -> must be skipped, not duplicated!
+                nhk_did = int(col.decks.id("NHK Deck"))
+                pre = col.new_note(custom)
+                pre["Word"] = "食べる"
+                pre["Meaning"] = "my custom meaning"
+                col.add_note(pre, nhk_did)
+                pre_nid = int(pre.id)
+
+                fmap = {"Word": "Expression", "Meaning": "MainDefinition"}
+                res = import_custom_notes_into_collection(
+                    col,
+                    raw_apkg,
+                    target_deck_name="NHK Deck",
+                    target_notetype_id=custom_mid,
+                    field_map=fmap,
+                )
+                self.assertEqual(res.primary_deck_id, nhk_did)
+                self.assertFalse(res.primary_deck_is_new)
+                self.assertEqual(res.added, 1)
+                self.assertEqual(res.skipped, 1)
+                # Zero Lapis note type was created in the collection!
+                self.assertIsNone(col.models.by_name("Lapis"))
+                # New note ("猫") has only Word & Meaning populated, Notes blank, and word ID stored locally!
+                new_nid = res.added_note_ids[0]
+                new_note = col.get_note(new_nid)
+                self.assertEqual(new_note["Word"], "猫")
+                self.assertEqual(new_note["Meaning"], "def")
+                self.assertEqual(new_note["Notes"], "")
+                self.assertNotIn("<!-- jiten:", new_note["Word"])
+                self.assertNotIn("<!-- jiten:", new_note["Meaning"])
+                self.assertEqual(res.added_note_word_ids, {new_nid: (202, 0)})
+
+                # Persist link and verify Sync/Card Info/Deck Tools fallbacks + update after total field edit!
+                store = ImportedDeckStore(tmp)
+                link = ImportedDeckLink(
+                    anki_deck_id=nhk_did,
+                    jiten_deck_id=0,
+                    anki_deck_name="NHK Deck",
+                    download_payload={"format": 1, "downloadType": 1},
+                    jiten_unique_word_count=2,
+                    imported_note_ids=res.added_note_ids,
+                    imported_word_keys=res.added_word_keys,
+                    imported_note_hashes=res.added_note_hashes,
+                    study_deck_id=7,
+                    study_deck_title="NHK Deck",
+                    target_notetype_id=custom_mid,
+                    field_map=fmap,
+                    imported_note_word_ids=res.added_note_word_ids,
+                )
+                store.record("Main", link)
+                self.assertEqual(store.note_word_ids_map("Main"), {new_nid: (202, 0)})
+
+                # 1. Deck Tools suspend scan picks up exact (202, 0) from local note_word_ids!
+                snap = SnapshotStore(os.path.join(tmp, "snap.sqlite"))
+                nt_map = build_note_type_mapping(col, custom_mid, custom_field_map=fmap)
+                self.assertIsNotNone(nt_map)
+                self.assertEqual(nt_map.word_field, "Word")
+                self.assertEqual(nt_map.reading_field, "")
+                self.assertTrue(nt_map.parse_words)
+                sync_settings = Settings(
+                    api_key="ak_test",
+                    decks=[DeckSync(deck_id=nhk_did, deck_name="NHK Deck", note_types={custom_mid: nt_map})],
+                )
+                dt_scan = collect_new_deck_cards(
+                    col, nhk_did, sync_settings, snap, note_word_ids=store.note_word_ids_map("Main")
+                )
+                by_nid = {c.note_id: (c.word_id, c.reading_index) for c in dt_scan.candidates}
+                self.assertEqual(by_nid[new_nid], (202, 0))
+
+                # 2. Card Info picks up exact (202, 0) from get_note_word_ids fallback!
+                ci = CardInfoController(
+                    mw=SimpleNamespace(col=col),
+                    store=snap,
+                    get_settings=lambda: sync_settings,
+                    get_profile_gen=lambda: 1,
+                    anki_closing=lambda: False,
+                    notify=lambda *_a: None,
+                    run_background=lambda *_a: None,
+                    get_note_word_ids=lambda: store.note_word_ids_map("Main"),
+                )
+                emb, w, _r, _pw, _in_s = ci._extract_from_note(col, new_note, nhk_did, sync_settings)
+                self.assertEqual(emb, (202, 0))
+                self.assertEqual(w, "猫")
+
+                # 3. Sync collect.scan + build_chunk pick up exact (202, 0) for reviewed custom card!
+                cid = int(new_note.card_ids()[0])
+                card = col.get_card(cid)
+                card.start_timer()
+                col.sched.answerCard(card, 3)
+                s_scan = sync_collect.scan(col, sync_settings, note_word_ids=store.note_word_ids_map("Main"))
+                self.assertEqual(s_scan.embedded_ids.get(cid), (202, 0))
+                chunk = sync_collect.build_chunk(col, sync_settings, s_scan, [cid], note_word_ids=store.note_word_ids_map("Main"))
+                self.assertEqual(chunk.entries[0][1]["Card"]["WordId"], 202)
+                self.assertEqual(chunk.entries[0][1]["Card"]["ReadingIndex"], 0)
+
+                # 4. Even if the user edits ALL fields on the custom note, Deck Updater still matches via note_word_ids!
+                edited_note = col.get_note(new_nid)
+                edited_note["Word"] = "ねこ（カスタム）"
+                edited_note["Meaning"] = "totally custom"
+                col.update_note(edited_note)
+                incoming_next = read_apkg_notes(
+                    _build_apkg_bytes(
+                        [
+                            (1, _make_lapis_fields("猫", "ねこ", word_id=202), ""),
+                            (2, _make_lapis_fields("犬", "いぬ", word_id=303), ""),
+                        ]
+                    )
+                )
+                plan = plan_deck_update(col, link, incoming_next, settings=sync_settings)
+                self.assertEqual([n.word for n in plan.to_add], ["犬"])
+                self.assertEqual(plan.target_notetype_id, custom_mid)
+                upd_res = apply_deck_update(col, plan, remove_unstudied=False)
+                self.assertEqual(len(upd_res.added_note_ids), 1)
+                dog_nid = upd_res.added_note_ids[0]
+                self.assertEqual(upd_res.added_note_word_ids, {dog_nid: (303, 0)})
+                self.assertEqual(col.get_note(dog_nid)["Word"], "犬")
+                # Pre-existing and edited notes stayed completely untouched!
+                self.assertEqual(col.get_note(pre_nid)["Meaning"], "my custom meaning")
+                self.assertEqual(col.get_note(new_nid)["Meaning"], "totally custom")
+
+                # 5. Missing deleted custom note type fails cleanly with a readable message.
+                from dataclasses import replace
+
+                broken_link = replace(link, target_notetype_id=99999999)
+                broken_incoming = read_apkg_notes(_build_apkg_bytes([(1, _make_lapis_fields("鳥", "とり", word_id=404), "")]))
+                broken_plan = plan_deck_update(col, broken_link, broken_incoming)
+                self.assertTrue(broken_plan.missing_custom_notetype)
+                with self.assertRaisesRegex(RuntimeError, "no longer available"):
+                    apply_deck_update(col, broken_plan, remove_unstudied=False)
+            finally:
+                col.close()
+
+    def test_custom_notetype_filters_cloze_detects_renamed_field_and_warns_sync_conflict(self) -> None:
+        from jiten_suite.importer.field_map_ui import list_anki_notetypes
+        from jiten_suite.importer.importer import register_deck_with_sync
+
+        with tempfile.TemporaryDirectory() as tmp:
+            col, did, _model = self._setup_collection(tmp)
+            try:
+                # 1. Cloze note types are excluded from custom mapping options.
+                listed_names = [name for _mid, name, _f in list_anki_notetypes(col)]
+                self.assertNotIn("Cloze", listed_names)
+                self.assertIn("Basic", listed_names)
+
+                # 2. Renaming any mapped field flags missing_custom_notetype instead of silently dropping it.
+                basic = col.models.by_name("Basic")
+                basic_mid = int(basic["id"])
+                link = ImportedDeckLink(
+                    anki_deck_id=did,
+                    jiten_deck_id=501,
+                    anki_deck_name="Renamed Field Deck",
+                    download_payload={"format": 1, "downloadType": 1},
+                    target_notetype_id=basic_mid,
+                    field_map={"Front": "Expression", "Back": "MainDefinition"},
+                )
+                basic["flds"][1]["name"] = "NewBack"
+                col.models.save(basic)
+                incoming = read_apkg_notes(_build_apkg_bytes([(1, _make_lapis_fields("猫", "ねこ", word_id=10), "")]))
+                plan = plan_deck_update(col, link, incoming)
+                self.assertTrue(plan.missing_custom_notetype)
+
+                # 3. Changing a note type's Word field warns when Sync already maps that note type to another field.
+                cur_settings = Settings(sync_enabled=True, decks=[])
+                reg1 = register_deck_with_sync(
+                    col,
+                    did,
+                    "Renamed Field Deck",
+                    [basic_mid],
+                    new_deck=True,
+                    get_settings=lambda: cur_settings,
+                    save_settings=lambda s: None,
+                    custom_field_map={"Front": "Expression"},
+                )
+                self.assertEqual(reg1.status, "added")
+                reg2 = register_deck_with_sync(
+                    col,
+                    did,
+                    "Renamed Field Deck",
+                    [basic_mid],
+                    new_deck=False,
+                    get_settings=lambda: cur_settings,
+                    save_settings=lambda s: None,
+                    custom_field_map={"NewBack": "Expression"},
+                )
+                self.assertEqual(reg2.status, "conflict")
+                self.assertIn("Front", reg2.message)
+
+                # 4. Frequency reorder uses saved custom field mapping when Sync is off (even if word is on Back).
+                from jiten_suite.deck_tools.frequency import collect_reposition_candidates, parse_frequency_csv, plan_reposition
+
+                rev_did = int(col.decks.id("Reverse Custom Deck"))
+                rev_note = col.new_note(basic)
+                rev_note["Front"] = "cat"
+                rev_note["NewBack"] = "猫"
+                col.add_note(rev_note, rev_did)
+                no_sync = Settings(sync_enabled=False, decks=[])
+                dname, cands = collect_reposition_candidates(
+                    col,
+                    rev_did,
+                    no_sync,
+                    deck_field_maps={(rev_did, basic_mid): {"Front": "MainDefinition", "NewBack": "Expression"}},
+                )
+                self.assertEqual(len(cands), 1)
+                self.assertEqual(cands[0].word, "猫")
+                table = parse_frequency_csv("Word,Reading,Rank\n猫,ねこ,42\n".encode("utf-8"))
+                rplan = plan_reposition(rev_did, dname, "Global", cands, table)
+                self.assertEqual(rplan.matched_count, 1)
+            finally:
+                col.close()
 
 
 if __name__ == "__main__":

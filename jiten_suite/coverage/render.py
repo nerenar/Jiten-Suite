@@ -1496,7 +1496,6 @@ _TOKEN_RE = re.compile(
     r"|</div\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-_DIV_ID_RE = re.compile(r"(?<![-\w])id\s*=", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -1519,7 +1518,7 @@ def place_in_stats(stats_html: str, widget_html: str, position: str) -> str:
                 continue
             if div_depth == 0:
                 idx = match.start()
-                if lower.startswith("<style") or (lower.startswith("<div") and _DIV_ID_RE.search(token)):
+                if lower.startswith("<style") or lower.startswith("<div"):
                     if _has_visible_text(stats_html[:idx]):
                         return stats_html[:idx] + widget_html + stats_html[idx:]
             if lower.startswith("<div"):

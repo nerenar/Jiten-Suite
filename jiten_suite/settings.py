@@ -431,6 +431,28 @@ class DownloadPreferences:
         )
 
 
+def normalize_custom_note_type_maps(value: object) -> dict[str, dict[str, str]]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for raw_mid, raw_map in value.items():
+        try:
+            mid = int(raw_mid)
+        except (TypeError, ValueError):
+            continue
+        if mid <= 0 or not isinstance(raw_map, dict):
+            continue
+        cleaned: dict[str, str] = {}
+        for k, v in raw_map.items():
+            ak = str(k or "").strip()
+            jv = str(v or "").strip()
+            if ak and jv:
+                cleaned[ak] = jv
+        if cleaned:
+            out[str(mid)] = cleaned
+    return out
+
+
 @dataclass
 class ImporterSettings:
     enabled: bool = True
@@ -443,6 +465,7 @@ class ImporterSettings:
     auto_update_linked_decks: bool = False
     remove_removed_new_cards: bool = True
     download_prefs: DownloadPreferences = field(default_factory=DownloadPreferences)
+    custom_note_type_maps: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def effective_parent_deck(self) -> str:
@@ -466,10 +489,11 @@ class ImporterSettings:
             auto_update_linked_decks=bool(conf.get("auto_update_linked_decks", False)),
             remove_removed_new_cards=bool(conf.get("remove_removed_new_cards", True)),
             download_prefs=prefs,
+            custom_note_type_maps=normalize_custom_note_type_maps(conf.get("custom_note_type_maps")),
         )
 
     def to_config(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "enabled": bool(self.enabled),
             "show_toolbar_button": bool(self.show_toolbar_button),
             "use_parent_deck": bool(self.use_parent_deck),
@@ -481,6 +505,10 @@ class ImporterSettings:
             "remove_removed_new_cards": bool(self.remove_removed_new_cards),
             "download_prefs": self.download_prefs.to_config(),
         }
+        cleaned_maps = normalize_custom_note_type_maps(self.custom_note_type_maps)
+        if cleaned_maps:
+            out["custom_note_type_maps"] = cleaned_maps
+        return out
 
 
 VALID_SENTENCE_MODES = ("random", "easiest", "hardest", "readable")

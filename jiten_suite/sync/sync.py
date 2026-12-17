@@ -92,7 +92,7 @@ class PushResult:
             text = "Jiten: Already up to date."
         else:
             card_word = "card" if self.cards_sent == 1 else "cards"
-            text = f"Jiten: sent {self.cards_sent} {card_word} ({self.imported} new, {self.updated} updated)"
+            text = f"Sent {self.cards_sent} {card_word} to Jiten ({self.imported} new, {self.updated} updated)"
             unmatched_count = max(self.unmatched_total, len(self.unmatched_words))
             if unmatched_count:
                 word_label = "word" if unmatched_count == 1 else "words"
@@ -137,6 +137,7 @@ class SyncRunner:
         should_continue: Callable[[], bool] = lambda: True,
         confirm: Callable[[preview.Preview, Callable[[], None], Callable[[], None]], None] | None = None,
         get_session_token: Callable[[], Any] = lambda: None,
+        get_note_word_ids: Callable[[str], dict[int, tuple[int, int]]] | None = None,
     ):
         self.executor = executor
         self.store = store
@@ -147,6 +148,7 @@ class SyncRunner:
         self.should_continue = should_continue
         self.confirm = confirm
         self.get_session_token = get_session_token
+        self.get_note_word_ids = get_note_word_ids
         self.active_credentials: tuple[str, str] | None = None
         self.running = False
 
@@ -275,7 +277,10 @@ class _Push:
     def _scan(self, col: Any) -> tuple[collect.Scan, dict[int, str]]:
         if col is None:
             raise RuntimeError("Collection closed")
-        scan = collect.scan(col, self.settings)
+        self.note_word_ids = (
+            self.r.get_note_word_ids(self.profile_name) if self.r.get_note_word_ids is not None else {}
+        )
+        scan = collect.scan(col, self.settings, note_word_ids=self.note_word_ids)
         previous: dict[int, str] = {} if self.full else self.r.store.load(self.key)
         return scan, previous
 
@@ -479,7 +484,13 @@ class _Push:
         def read_chunk(col):
             if col is None:
                 raise RuntimeError("Collection closed")
-            return collect.build_chunk(col, self.settings, self.scan, chunk)
+            return collect.build_chunk(
+                col,
+                self.settings,
+                self.scan,
+                chunk,
+                note_word_ids=getattr(self, "note_word_ids", None),
+            )
 
         self._run(read_chunk, self._after_build,
                   with_collection=True, label=self._label(label))

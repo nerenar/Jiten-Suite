@@ -1483,6 +1483,9 @@ class SettingsDialog(QDialog):
             auto_update_linked_decks=self.imp_auto_update_check.isChecked(),
             remove_removed_new_cards=self.imp_remove_unstudied_check.isChecked(),
             download_prefs=self.settings.importer.download_prefs,
+            custom_note_type_maps={
+                k: dict(v) for k, v in self.settings.importer.custom_note_type_maps.items()
+            },
         )
         ci = CardInfoSettings(
             enabled=self.ci_enabled_check.isChecked(),
@@ -1819,6 +1822,10 @@ class SettingsDialog(QDialog):
         self.settings.importer.download_prefs = DownloadPreferences.from_config(prefs_dict)
         remove_new = bool(getattr(settings.importer, "remove_removed_new_cards", True))
         self.settings.importer.remove_removed_new_cards = remove_new
+        nt_maps = {
+            str(k): dict(v) for k, v in (getattr(settings.importer, "custom_note_type_maps", None) or {}).items()
+        }
+        self.settings.importer.custom_note_type_maps = nt_maps
         if self.imp_remove_unstudied_check.isChecked() != remove_new:
             self.imp_remove_unstudied_check.blockSignals(True)
             self.imp_remove_unstudied_check.setChecked(remove_new)
@@ -1835,6 +1842,7 @@ class SettingsDialog(QDialog):
         if isinstance(imp_saved, dict):
             imp_saved["download_prefs"] = prefs_dict
             imp_saved["remove_removed_new_cards"] = remove_new
+            imp_saved["custom_note_type_maps"] = {str(k): dict(v) for k, v in nt_maps.items()}
 
         ci_ext = settings.card_info
         self.settings.card_info.show_overall_rank = ci_ext.show_overall_rank

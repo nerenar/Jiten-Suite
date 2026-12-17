@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 from ..client import JitenError
 
@@ -40,6 +40,14 @@ class SessionCache:
             self._items.move_to_end(key)
             while len(self._items) > self.max_entries:
                 self._items.popitem(last=False)
+
+    def remove_where(self, predicate: Callable[[str], bool]) -> int:
+        removed = 0
+        with self._lock:
+            for key in [k for k in self._items if predicate(k)]:
+                self._items.pop(key, None)
+                removed += 1
+        return removed
 
     def clear(self) -> None:
         with self._lock:

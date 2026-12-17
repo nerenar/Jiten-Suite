@@ -936,7 +936,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(
             PushResult(ok=True, cards_sent=600, imported=100, updated=0,
                        unmatched_words=["あ", "い"], unmatched_total=520).summary(),
-            "Jiten: sent 600 cards (100 new, 0 updated), 520 words not found (see Tools → Jiten → Settings…).",
+            "Sent 600 cards to Jiten (100 new, 0 updated), 520 words not found (see Tools → Jiten → Settings…).",
         )
 
     def test_failed_full_resync_does_not_wipe_existing_snapshot(self):
@@ -1177,6 +1177,33 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.cards_sent, 0)
         self.assertEqual(self.jiten.requests, [])
+
+    def test_toolbar_sync_highlight_helpers(self):
+        from jiten_suite import addon
+
+        self.assertIn(
+            'class="hitem normal-sync"',
+            addon._add_normal_sync_class('<a class=hitem id="jiten_sync">Jiten Sync</a>'),
+        )
+        self.assertIn(
+            'class="hitem normal-sync"',
+            addon._add_normal_sync_class('<a class="hitem" id="jiten_sync">Jiten Sync</a>'),
+        )
+
+        orig_dirty = addon._sync_dirty
+        orig_runner = addon._runner
+        try:
+            addon._sync_dirty = False
+            addon._runner = None
+            self.assertFalse(addon._jiten_sync_pending(self.settings))
+            addon._sync_dirty = True
+            self.assertTrue(addon._jiten_sync_pending(self.settings))
+            # Disabled sync never highlights even when dirty.
+            disabled = Settings(api_key=self.settings.api_key, decks=self.settings.decks, sync_enabled=False)
+            self.assertFalse(addon._jiten_sync_pending(disabled))
+        finally:
+            addon._sync_dirty = orig_dirty
+            addon._runner = orig_runner
 
 
 if __name__ == "__main__":

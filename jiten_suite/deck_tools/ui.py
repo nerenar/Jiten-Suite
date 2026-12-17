@@ -125,6 +125,7 @@ class SuspendKnownDialog(QDialog):
 
         form = QFormLayout()
         self.deck_combo = QComboBox()
+        self.deck_combo.setMaxVisibleItems(20)
         for did, name in self._decks:
             self.deck_combo.addItem(name, did)
         if initial_deck_id is not None:
@@ -508,6 +509,7 @@ class ReorderFrequencyDialog(QDialog):
 
         form = QFormLayout()
         self.deck_combo = QComboBox()
+        self.deck_combo.setMaxVisibleItems(20)
         for did, name in self._decks:
             self.deck_combo.addItem(name, did)
         if initial_deck_id is not None:
@@ -518,6 +520,7 @@ class ReorderFrequencyDialog(QDialog):
         form.addRow("Deck", self.deck_combo)
 
         self.source_combo = QComboBox()
+        self.source_combo.setMaxVisibleItems(20)
         self.source_combo.addItem("Global (all Jiten)", "global")
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
             self.source_combo.addItem(mt_label, f"media:{mt_id}")

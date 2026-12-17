@@ -156,6 +156,7 @@ class CoverageController:
         on_update_deck: Callable[[int, MediaDeck | None], None] | None = None,
         on_update_all_decks: Callable[[list[tuple[int, MediaDeck]]], None] | None = None,
         on_in_anki_fetched: Callable[[list[MediaDeck]], None] | None = None,
+        on_refreshed: Callable[[str, bool], None] | None = None,
     ):
         self.mw = mw
         self.cache_store = cache_store
@@ -164,6 +165,7 @@ class CoverageController:
         self.on_update_deck = on_update_deck
         self.on_update_all_decks = on_update_all_decks
         self.on_in_anki_fetched = on_in_anki_fetched
+        self.on_refreshed = on_refreshed
         self.get_settings = get_settings
         self.save_settings = save_settings
         self.get_profile_name = get_profile_name
@@ -900,6 +902,8 @@ class CoverageController:
             self.on_status_changed()
             if target_tab == "in_anki" and page.decks and self.on_in_anki_fetched is not None:
                 self.on_in_anki_fetched(list(page.decks))
+            if self.on_refreshed is not None:
+                self.on_refreshed(target_tab, bool(manual))
             if manual and getattr(self.mw, "state", None) != "deckBrowser":
                 self.notify("Jiten Coverage updated.", 3000)
             self._drain_pending_refresh()

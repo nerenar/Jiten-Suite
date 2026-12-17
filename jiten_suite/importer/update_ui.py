@@ -26,6 +26,12 @@ from ..client import DOWNLOAD_TYPE_FULL, ORDER_IMPORT_ORDER, DownloadOptions, bu
 from ..imported_decks import ImportedDeckLink
 from ..qt_helpers import fit_dialog_height, qt_enum as _enum, wrap_label
 from ..settings import DEFAULT_ORDER, DownloadPreferences
+from .field_map_ui import (
+    FieldMappingDialog,
+    clean_field_map_for_notetype,
+    field_map_has_word,
+    is_default_jiten_notetype,
+)
 from .updater import DeckUpdatePlan, DeckUpdateResult, describe_download_payload
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -34,6 +40,7 @@ _ADJUST_TO_CONTENTS = _enum(QComboBox, "SizeAdjustPolicy", "AdjustToContents")
 _POL_EXPANDING = _enum(QSizePolicy, "Policy", "Expanding")
 _POL_FIXED = _enum(QSizePolicy, "Policy", "Fixed")
 _POL_PREFERRED = _enum(QSizePolicy, "Policy", "Preferred")
+_POL_MAXIMUM = _enum(QSizePolicy, "Policy", "Maximum")
 _ALIGN_LEFT = _enum(Qt, "AlignmentFlag", "AlignLeft")
 _ALIGN_TOP = _enum(Qt, "AlignmentFlag", "AlignTop")
 _ITEM_IS_CHECKABLE = _enum(Qt, "ItemFlag", "ItemIsUserCheckable")
@@ -74,14 +81,14 @@ def _wrap(text: str) -> QLabel:
     label = wrap_label(text)
     label.setTextFormat(_PLAIN_TEXT)
     label.setAlignment(_ALIGN_LEFT | _ALIGN_TOP)
-    label.setSizePolicy(_POL_EXPANDING, _POL_PREFERRED)
+    label.setSizePolicy(_POL_EXPANDING, _POL_MAXIMUM)
     return label
 
 
 def _format_preview_lines(plan: DeckUpdatePlan, include_removals: bool) -> str:
     lines: list[str] = []
     if plan.to_add:
-        lines.append(f"New cards to add ({len(plan.to_add):,}):")
+        lines.append(f"New notes to add ({len(plan.to_add):,}):")
         for note in plan.to_add[:MAX_PREVIEW_LINES]:
             if note.reading and note.reading != note.word:
                 lines.append(f"  + {note.word} ({note.reading})")
@@ -92,7 +99,7 @@ def _format_preview_lines(plan: DeckUpdatePlan, include_removals: bool) -> str:
     if include_removals and plan.to_remove:
         if lines:
             lines.append("")
-        lines.append(f"Untouched new cards to remove ({len(plan.to_remove):,}):")
+        lines.append(f"Untouched new notes to remove ({len(plan.to_remove):,}):")
         for item in plan.to_remove[:MAX_PREVIEW_LINES]:
             if item.reading and item.reading != item.word:
                 lines.append(f"  - {item.word} ({item.reading})")
@@ -158,6 +165,9 @@ class DeckUpdateDialog(QDialog):
         on_set_ignore: Callable[[bool], None],
         on_set_remove_pref: Callable[[bool], None],
         coverage_enabled: bool = True,
+        notetypes: list[tuple[int, str, list[str]]] | None = None,
+        saved_notetype_maps: dict[str, dict[str, str]] | None = None,
+        on_set_notetype: Callable[[int | None, dict[str, str]], None] | None = None,
     ):
         super().__init__(parent)
         self._link = link
@@ -171,6 +181,21 @@ class DeckUpdateDialog(QDialog):
         self._on_set_ignore = on_set_ignore
         self._on_set_remove_pref = on_set_remove_pref
         self._coverage_enabled = coverage_enabled
+        self._notetypes: list[tuple[int, str, list[str]]] = list(notetypes or [])
+        self._notetype_by_id: dict[int, tuple[str, list[str]]] = {
+            mid: (name, fields) for mid, name, fields in self._notetypes
+        }
+        self._saved_notetype_maps: dict[str, dict[str, str]] = {
+            str(k): dict(v) for k, v in (saved_notetype_maps or {}).items()
+        }
+        self._on_set_notetype = on_set_notetype
+        self._selected_notetype_id: int | None = (
+            int(link.target_notetype_id) if link.has_custom_notetype and link.target_notetype_id else None
+        )
+        self._selected_field_map: dict[str, str] = dict(link.field_map) if link.has_custom_notetype else {}
+        if self._selected_notetype_id is not None and self._selected_field_map:
+            self._saved_notetype_maps.setdefault(str(self._selected_notetype_id), dict(self._selected_field_map))
+        self._updating_notetype_ui = False
         self._plan: DeckUpdatePlan | None = None
         self._active_payload: dict[str, Any] | None = dict(link.download_payload) if link.download_payload else None
         self._plans_by_preset: dict[str, tuple[DeckUpdatePlan, dict[str, Any]]] = {}
@@ -183,7 +208,7 @@ class DeckUpdateDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         fallback_title = (
             f"Jiten Study Deck #{link.study_deck_id}" if link.is_study_deck else f"Jiten Deck #{link.jiten_deck_id}"
@@ -241,6 +266,47 @@ class DeckUpdateDialog(QDialog):
             hint.setStyleSheet("color: palette(placeholder-text);")
             layout.addWidget(hint)
 
+        self._notetype_row = QWidget()
+        nt_outer = QVBoxLayout(self._notetype_row)
+        nt_outer.setContentsMargins(0, 0, 0, 0)
+        nt_outer.setSpacing(4)
+        nt_line = QHBoxLayout()
+        nt_line.setContentsMargins(0, 0, 0, 0)
+        nt_line.setSpacing(8)
+        nt_line.addWidget(QLabel("Note type:"))
+        self.notetype_combo = QComboBox()
+        self.notetype_combo.setMaxVisibleItems(20)
+        self.notetype_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
+        self.notetype_combo.setMinimumWidth(160)
+        self.notetype_combo.setMaximumWidth(280)
+        self.notetype_combo.addItem("Jiten default", None)
+        custom_notetypes_shown = 0
+        for mid, name, _fields in self._notetypes:
+            if is_default_jiten_notetype(name) and mid != self._selected_notetype_id:
+                continue
+            self.notetype_combo.addItem(name, mid)
+            custom_notetypes_shown += 1
+        if self._selected_notetype_id is not None and self._selected_notetype_id not in self._notetype_by_id:
+            self.notetype_combo.addItem(f"Missing note type (#{self._selected_notetype_id})", self._selected_notetype_id)
+            custom_notetypes_shown += 1
+        nt_idx = self.notetype_combo.findData(self._selected_notetype_id)
+        self.notetype_combo.setCurrentIndex(nt_idx if nt_idx >= 0 else 0)
+        self.notetype_combo.currentIndexChanged.connect(self._on_notetype_changed)
+        nt_line.addWidget(self.notetype_combo)
+        self.map_fields_btn = QPushButton("Map fields…")
+        self.map_fields_btn.setAutoDefault(False)
+        self.map_fields_btn.setDefault(False)
+        self.map_fields_btn.clicked.connect(self._on_map_fields_clicked)
+        nt_line.addWidget(self.map_fields_btn)
+        nt_line.addStretch(1)
+        nt_outer.addLayout(nt_line)
+        self.notetype_hint = _wrap("")
+        self.notetype_hint.setStyleSheet("color: palette(placeholder-text);")
+        nt_outer.addWidget(self.notetype_hint)
+        self._notetype_row.setVisible(bool(self._on_set_notetype is not None and custom_notetypes_shown > 0))
+        self._sync_notetype_controls()
+        layout.addWidget(self._notetype_row)
+
         self.status_label = _wrap(
             "Checking Jiten for updates…" if link.has_saved_options else "Click Check for updates to preview changes."
         )
@@ -261,10 +327,10 @@ class DeckUpdateDialog(QDialog):
         self.remove_check.toggled.connect(self._on_remove_toggled)
         layout.addWidget(self.remove_check)
 
-        self.ignore_check = QCheckBox("Disable automatic update checks for this deck")
+        self.ignore_check = QCheckBox("Ignore updates for this deck")
         self.ignore_check.setToolTip("Saved immediately.")
         self.ignore_check.setChecked(bool(link.ignore_updates))
-        self.ignore_check.setVisible(link.has_saved_options and not link.is_study_deck)
+        self.ignore_check.setVisible(link.has_saved_options)
         self.ignore_check.toggled.connect(self._on_ignore_toggled)
         layout.addWidget(self.ignore_check)
 
@@ -272,7 +338,7 @@ class DeckUpdateDialog(QDialog):
         btn_row.setSpacing(8)
         self.skip_btn = QPushButton("Skip this update")
         self.skip_btn.setToolTip("Dismiss this update notice until Jiten adds more changes to this deck.")
-        self.skip_btn.setVisible(bool(self._has_update_badge and not link.ignore_updates and not link.is_study_deck))
+        self.skip_btn.setVisible(bool(self._has_update_badge and not link.ignore_updates))
         self.skip_btn.clicked.connect(self._on_skip_clicked)
         btn_row.addWidget(self.skip_btn)
 
@@ -324,7 +390,7 @@ class DeckUpdateDialog(QDialog):
             target_h = layout.heightForWidth(target_w)
         else:
             target_h = layout.sizeHint().height()
-        final_h = max(target_h + 12, layout.sizeHint().height() + 12, layout.minimumSize().height() + 12)
+        final_h = max(target_h, layout.minimumSize().height()) + 6
         self.resize(target_w, final_h)
 
     def closeEvent(self, event: Any) -> None:
@@ -334,6 +400,107 @@ class DeckUpdateDialog(QDialog):
     def reject(self) -> None:
         self._closed = True
         super().reject()
+
+    def _sync_notetype_controls(self, *, just_saved: bool = False) -> None:
+        mid = self._selected_notetype_id
+        if mid is None:
+            self.map_fields_btn.setVisible(False)
+            if just_saved:
+                self.notetype_hint.setText("Saved (Jiten default). Changes apply to newly added cards only.")
+                self.notetype_hint.setVisible(True)
+            else:
+                self.notetype_hint.setVisible(False)
+            return
+        info = self._notetype_by_id.get(mid)
+        if info is None:
+            self.map_fields_btn.setVisible(False)
+            self.notetype_hint.setText(
+                "This custom note type no longer exists in Anki. Pick another note type or Jiten default."
+            )
+            self.notetype_hint.setVisible(True)
+            return
+        self.map_fields_btn.setVisible(True)
+        count = len(self._selected_field_map)
+        noun = "field" if count == 1 else "fields"
+        saved_tag = " (saved)" if just_saved else ""
+        self.notetype_hint.setText(
+            f"{count} {noun} mapped{saved_tag}. Changes apply to newly added cards only."
+        )
+        self.notetype_hint.setVisible(True)
+
+    def _revert_notetype_combo(self) -> None:
+        self._updating_notetype_ui = True
+        try:
+            idx = self.notetype_combo.findData(self._selected_notetype_id)
+            self.notetype_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._updating_notetype_ui = False
+
+    def _commit_notetype(self, mid: int | None, field_map: dict[str, str]) -> None:
+        self._selected_notetype_id = mid
+        self._selected_field_map = dict(field_map) if (mid is not None and field_map) else {}
+        if mid is not None and self._selected_field_map:
+            self._saved_notetype_maps[str(mid)] = dict(self._selected_field_map)
+        self._sync_notetype_controls(just_saved=True)
+        if self._on_set_notetype is not None:
+            self._on_set_notetype(self._selected_notetype_id, dict(self._selected_field_map))
+        self._plans_by_preset.clear()
+        needs_recheck = self._plan is None or bool(self._plan.to_add) or self._plan.missing_custom_notetype
+        if needs_recheck and self._active_payload is not None and not self._busy:
+            preset_key = None if self._link.has_saved_options else str(self.preset_combo.currentData() or "")
+            self._start_check(self._active_payload, preset_key=preset_key)
+        else:
+            self._fit_size()
+
+    def _open_field_mapper_for(self, mid: int, initial_map: dict[str, str] | None) -> dict[str, str] | None:
+        info = self._notetype_by_id.get(mid)
+        if info is None:
+            return None
+        nt_name, nt_fields = info
+        dlg = FieldMappingDialog(
+            self,
+            notetype_name=nt_name,
+            anki_fields=nt_fields,
+            initial_map=initial_map,
+            for_existing_deck=True,
+        )
+        if dlg.exec():
+            return dict(dlg.result_map)
+        return None
+
+    def _on_notetype_changed(self, _index: int = 0) -> None:
+        if self._updating_notetype_ui or self._busy:
+            return
+        chosen = self.notetype_combo.currentData()
+        if chosen is None:
+            if self._selected_notetype_id is not None:
+                self._commit_notetype(None, {})
+            return
+        mid = int(chosen)
+        info = self._notetype_by_id.get(mid)
+        if info is None:
+            self._revert_notetype_combo()
+            return
+        _nt_name, nt_fields = info
+        raw_existing = (
+            self._selected_field_map if mid == self._selected_notetype_id else self._saved_notetype_maps.get(str(mid))
+        ) or {}
+        cleaned = clean_field_map_for_notetype(raw_existing, nt_fields)
+        if len(cleaned) == len(raw_existing) and field_map_has_word(cleaned):
+            self._commit_notetype(mid, cleaned)
+            return
+        picked = self._open_field_mapper_for(mid, cleaned)
+        if picked is not None and field_map_has_word(picked):
+            self._commit_notetype(mid, picked)
+        else:
+            self._revert_notetype_combo()
+
+    def _on_map_fields_clicked(self) -> None:
+        if self._busy or self._selected_notetype_id is None:
+            return
+        picked = self._open_field_mapper_for(self._selected_notetype_id, self._selected_field_map)
+        if picked is not None and field_map_has_word(picked):
+            self._commit_notetype(self._selected_notetype_id, picked)
 
     def _on_ignore_toggled(self, checked: bool) -> None:
         self._on_set_ignore(bool(checked))
@@ -394,6 +561,8 @@ class DeckUpdateDialog(QDialog):
         self.apply_btn.setEnabled(False)
         self.check_btn.setEnabled(False)
         self.preset_combo.setEnabled(False)
+        self.notetype_combo.setEnabled(False)
+        self.map_fields_btn.setEnabled(False)
         self.unlink_btn.setEnabled(False)
         self.skip_btn.setEnabled(False)
         self.retry_btn.setVisible(False)
@@ -408,6 +577,8 @@ class DeckUpdateDialog(QDialog):
                 self._busy = False
                 self.check_btn.setEnabled(True)
                 self.preset_combo.setEnabled(True)
+                self.notetype_combo.setEnabled(True)
+                self.map_fields_btn.setEnabled(True)
                 self.unlink_btn.setEnabled(True)
                 self.skip_btn.setEnabled(True)
                 if error is not None:
@@ -435,7 +606,7 @@ class DeckUpdateDialog(QDialog):
         include_rem = bool(rem_n and self.remove_check.isChecked())
 
         if rem_n:
-            noun = "untouched new card" if rem_n == 1 else "untouched new cards"
+            noun = "untouched new note" if rem_n == 1 else "untouched new notes"
             self.remove_check.setText(f"Remove {rem_n:,} {noun} no longer included by Jiten")
             self.remove_check.setVisible(True)
         else:
@@ -446,7 +617,7 @@ class DeckUpdateDialog(QDialog):
             if plan.already_present:
                 extras.append(f"{plan.already_present:,} already in deck")
             if plan.skipped_deleted:
-                c_noun = "card" if plan.skipped_deleted == 1 else "cards"
+                c_noun = "note" if plan.skipped_deleted == 1 else "notes"
                 extras.append(f"Skipped {plan.skipped_deleted:,} previously deleted {c_noun}")
             suffix = f" ({', '.join(extras)})" if extras else ""
             self.status_label.setText(f"Your Anki deck is already up to date with Jiten.{suffix}")
@@ -459,18 +630,21 @@ class DeckUpdateDialog(QDialog):
 
         parts: list[str] = []
         if add_n:
-            noun = "new card" if add_n == 1 else "new cards"
+            noun = "new note" if add_n == 1 else "new notes"
             parts.append(f"{add_n:,} {noun} to add")
         if plan.already_present:
             parts.append(f"{plan.already_present:,} already in deck")
         if plan.deck_total_notes > plan.already_present and plan.incoming_total > 0:
             parts.append(f"{plan.deck_total_notes:,} total in Anki deck")
         if plan.skipped_deleted:
-            c_noun = "card" if plan.skipped_deleted == 1 else "cards"
+            c_noun = "note" if plan.skipped_deleted == 1 else "notes"
             parts.append(f"Skipped {plan.skipped_deleted:,} previously deleted {c_noun}")
         if plan.protected_removed:
-            p_noun = "card" if plan.protected_removed == 1 else "cards"
+            p_noun = "note" if plan.protected_removed == 1 else "notes"
             parts.append(f"{plan.protected_removed:,} studied/edited {p_noun} kept")
+        missing_nt = bool(plan.missing_custom_notetype and add_n > 0)
+        if missing_nt:
+            parts.append("custom note type or mapped fields missing")
         self.status_label.setText(" · ".join(parts) if parts else "Ready to update.")
 
         preview_text = _format_preview_lines(plan, include_removals=include_rem)
@@ -484,7 +658,7 @@ class DeckUpdateDialog(QDialog):
         else:
             self.preview_box.setVisible(False)
 
-        has_selected_work = add_n > 0 or include_rem
+        has_selected_work = (add_n > 0 or include_rem) and not missing_nt
         self.apply_btn.setEnabled(has_selected_work)
         self.cancel_btn.setText("Cancel")
         self._fit_size()
@@ -558,6 +732,8 @@ class DeckUpdateDialog(QDialog):
         self.unlink_btn.setEnabled(False)
         self.cancel_btn.setEnabled(False)
         self.check_btn.setEnabled(False)
+        self.notetype_combo.setEnabled(False)
+        self.map_fields_btn.setEnabled(False)
         self.remove_check.setEnabled(False)
         self.status_label.setText("Applying deck update…")
 
@@ -571,6 +747,8 @@ class DeckUpdateDialog(QDialog):
                 self.cancel_btn.setEnabled(True)
                 self.unlink_btn.setEnabled(True)
                 self.check_btn.setEnabled(True)
+                self.notetype_combo.setEnabled(True)
+                self.map_fields_btn.setEnabled(True)
                 self.remove_check.setEnabled(True)
                 if error is not None:
                     self.apply_btn.setEnabled(True)
@@ -627,7 +805,7 @@ class UpdateAllDecksDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         noun = "deck" if deck_count == 1 else "decks"
         heading = _wrap(f"Update {deck_count} linked Jiten {noun}")
@@ -806,7 +984,7 @@ class UpdateAllDecksDialog(QDialog):
         include_rem = bool(total_rem and include_rem_flag)
 
         if total_rem:
-            noun = "untouched new card" if total_rem == 1 else "untouched new cards"
+            noun = "untouched new note" if total_rem == 1 else "untouched new notes"
             self.remove_check.setText(f"Remove {total_rem:,} {noun} no longer included by Jiten")
             self.remove_check.setVisible(True)
         else:
@@ -815,10 +993,10 @@ class UpdateAllDecksDialog(QDialog):
         if self._plans_by_deck:
             parts: list[str] = []
             if total_add:
-                noun = "new card" if total_add == 1 else "new cards"
+                noun = "new note" if total_add == 1 else "new notes"
                 parts.append(f"{total_add:,} {noun} to add")
             if include_rem:
-                noun = "untouched new card" if total_rem == 1 else "untouched new cards"
+                noun = "untouched new note" if total_rem == 1 else "untouched new notes"
                 parts.append(f"{total_rem:,} {noun} to remove")
             if parts:
                 deck_word = "deck" if len(selected) == 1 else "decks"

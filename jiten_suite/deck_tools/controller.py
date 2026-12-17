@@ -144,7 +144,7 @@ class DeckToolsController:
             if link is not None:
                 if settings.importer.enable_deck_updates and self.on_update_linked_deck is not None:
                     has_upd = bool(self.has_cached_update is not None and self.has_cached_update(int(deck_id)))
-                    label = "Update from Jiten (update available)…" if has_upd else "Update from Jiten…"
+                    label = "Update from Jiten… (update available)" if has_upd else "Update from Jiten…"
                     act_update = QAction(label, menu)
                     act_update.triggered.connect(
                         lambda _checked=False, did=int(deck_id): self.on_update_linked_deck(did)  # type: ignore[misc]
@@ -266,12 +266,18 @@ class DeckToolsController:
             done(False, problem)
             return
 
+        note_word_ids = (
+            self.imported_store.note_word_ids_map(self.get_profile_name())
+            if self.imported_store is not None
+            else None
+        )
         scan = collect_new_deck_cards(
             col,
             deck_id,
             settings,
             self.store,
             include_subdecks=include_subdecks,
+            note_word_ids=note_word_ids,
         )
         if scan.total_new_cards == 0 or not scan.candidates:
             empty_plan = SuspendPlan(
@@ -492,11 +498,18 @@ class DeckToolsController:
             done(False, problem)
             return
 
+        deck_field_maps: dict[tuple[int, int], dict[str, str]] = {}
+        if self.imported_store is not None:
+            for link in self.imported_store.live_links(self.get_profile_name(), col):
+                if link.has_custom_notetype and link.target_notetype_id:
+                    deck_field_maps[(int(link.anki_deck_id), int(link.target_notetype_id))] = dict(link.field_map)
+
         deck_name, candidates = collect_reposition_candidates(
             col,
             deck_id,
             settings,
             include_subdecks=include_subdecks,
+            deck_field_maps=deck_field_maps,
         )
         if not candidates:
             done(

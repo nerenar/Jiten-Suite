@@ -81,6 +81,7 @@ def _default_backup_path() -> str:
 def _fit_combo(combo: QComboBox) -> QComboBox:
     combo.setSizeAdjustPolicy(_COMBO_FIT)
     combo.setMinimumContentsLength(20)
+    combo.setMaxVisibleItems(20)
     return combo
 
 

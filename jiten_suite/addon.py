@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import textwrap
 import traceback
@@ -15,6 +16,7 @@ from aqt.operations import QueryOp
 from aqt.qt import QAction, QDesktopServices, QMenu, QUrl
 from aqt.utils import tooltip
 
+from .anki_helpers import safe_deck_and_child_ids
 from .card_info.controller import CardInfoController
 from .client import JitenClient, JitenError, address_problem
 from .coverage.cache import CacheStore
@@ -62,6 +64,8 @@ _profile_gen: int = 0
 _uninstalling: bool = False
 _preview_settings: Settings | None = None
 _card_info_active: bool = False
+_deck_render_hook: Callable[..., Any] | None = None
+_sync_dirty: bool = False
 
 
 def _sync_hot_hook_flags(settings: Settings) -> None:
@@ -231,7 +235,7 @@ def preview_settings(draft: Settings | None) -> None:
 
 
 def save_settings(settings: Settings, *, clear_backoff: bool = True) -> None:
-    global _preview_settings
+    global _preview_settings, _sync_dirty
     if _uninstalling or not os.path.isdir(PACKAGE_DIR):
         return
     _preview_settings = None
@@ -247,6 +251,8 @@ def save_settings(settings: Settings, *, clear_backoff: bool = True) -> None:
         _dismiss_preview()
         if previous.decks != settings.decks:
             _problems_shown.discard("confirm")
+        if not settings.sync_enabled or previous.account_key_id != settings.account_key_id:
+            _sync_dirty = False
         if clear_backoff and _auto is not None:
             _auto.settings_saved()
     if _coverage is not None:
@@ -299,10 +305,13 @@ def _prune_missing_sync_decks(*, clear_backoff: bool = True) -> list[str]:
 
 
 def _on_finished(result: PushResult) -> None:
+    global _sync_dirty
     if _auto is not None:
         _auto.on_finished(result)
     if result.profile_name and result.profile_name != _profile_name():
         return
+    if result.ok:
+        _sync_dirty = False
     if result.missing_decks:
         _prune_missing_sync_decks(clear_backoff=False)
     has_notice = bool(result.unmatched_words or result.config_problems or result.missing_decks)
@@ -333,7 +342,7 @@ def _on_finished(result: PushResult) -> None:
         _backup.maybe_run()
     if result.ok and result.cards_sent > 0 and _coverage is not None:
         _coverage.on_sync_finished(result.cards_sent)
-    _refresh_toolbar()
+    _update_toolbar_sync_color()
     _refresh_dialog()
 
 
@@ -592,35 +601,119 @@ def _on_toolbar_sync() -> None:
     sync_now(False, prune=False)
 
 
+def _jiten_sync_pending(settings: Settings | None = None) -> bool:
+    cfg = settings if settings is not None else _toolbar_settings()
+    if not cfg.sync_enabled or not cfg.api_key or not cfg.decks:
+        return False
+    if _sync_dirty:
+        return True
+    if _runner is not None:
+        meta = _runner.status()
+        if meta.get("error_kind") == "confirm":
+            return True
+        if meta.get("finished_at") and not meta.get("ok") and meta.get("error_kind") not in ("cancelled", "stopped"):
+            return True
+    return False
+
+
+def _add_normal_sync_class(link_html: str) -> str:
+    if 'class="hitem"' in link_html:
+        return link_html.replace('class="hitem"', 'class="hitem normal-sync"', 1)
+    if "class=hitem" in link_html:
+        return link_html.replace("class=hitem", 'class="hitem normal-sync"', 1)
+    return link_html
+
+
+def _jiten_sync_tooltip(settings: Settings) -> str:
+    tip = "Sync reviews to Jiten"
+    if not settings.api_key or not settings.decks:
+        return "Set up Jiten Sync"
+    if _runner is not None:
+        meta = _runner.status()
+        if meta.get("error_kind") == "confirm":
+            return "Jiten Sync: click to preview and confirm sync"
+        if meta.get("finished_at") and not meta.get("ok") and meta.get("error_kind") not in ("cancelled", "stopped"):
+            return "Jiten Sync: last sync failed. Click to retry."
+        if _sync_dirty:
+            return "Sync reviews to Jiten (unsynced reviews)"
+        if meta.get("config_problems") or meta.get("missing_decks"):
+            return "Sync reviews to Jiten (a deck or field changed. Open Tools → Jiten → Settings to fix)"
+        if meta.get("ok") and meta.get("finished_at"):
+            from .sync.ui import _local_time
+
+            return f"Sync reviews to Jiten (last synced {_local_time(meta['finished_at'])})"
+    return tip
+
+
+def _update_toolbar_sync_color(toolbar: Any = None) -> None:
+    tb = toolbar if toolbar is not None else getattr(_mw, "toolbar", None)
+    web = getattr(tb, "web", None)
+    if web is None or _uninstalling:
+        return
+    settings = _toolbar_settings()
+    method = "add" if _jiten_sync_pending(settings) else "remove"
+    tip_js = json.dumps(_jiten_sync_tooltip(settings))
+    try:
+        web.eval(
+            "(function(){var el=document.getElementById('jiten_sync');"
+            f"if(el){{el.classList.{method}('normal-sync');el.title={tip_js};}}}})();"
+        )
+    except Exception:
+        pass
+
+
+def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, _ease: int) -> None:
+    global _sync_dirty
+    if _sync_dirty or _anki_closing() or _mw.col is None:
+        return
+    settings = load_settings()
+    if not settings.sync_enabled or not settings.api_key or not settings.decks:
+        return
+    raw_odid = int(getattr(card, "odid", 0) or 0)
+    raw_did = int(getattr(card, "did", 0) or 0)
+    if raw_odid and raw_did:
+        try:
+            fdeck = _mw.col.decks.get(raw_did, default=False)
+            if isinstance(fdeck, dict) and not fdeck.get("resched", True):
+                return
+        except Exception:
+            pass
+    target_did = raw_odid or raw_did
+    if target_did <= 0:
+        return
+    try:
+        card_mid = int(card.note().mid)
+        card_ord = int(getattr(card, "ord", 0) or 0)
+    except Exception:
+        return
+    for deck in settings.decks:
+        mapping = deck.note_types.get(card_mid)
+        if (
+            mapping is not None
+            and card_ord == int(mapping.template_ord)
+            and target_did in safe_deck_and_child_ids(_mw.col, deck.deck_id)
+        ):
+            _sync_dirty = True
+            _update_toolbar_sync_color()
+            return
+
+
 def _on_toolbar_init(links: list[str], toolbar: Any) -> None:
     if _uninstalling or not getattr(_mw, "pm", None) or not _mw.pm.name:
         return
     settings = _toolbar_settings()
     if settings.sync_enabled and settings.show_toolbar_button:
-        tip = "Sync reviews to Jiten"
-        if not settings.api_key or not settings.decks:
-            tip = "Set up Jiten Sync"
-        elif _runner is not None:
-            meta = _runner.status()
-            if meta.get("error_kind") == "confirm":
-                tip = "Jiten Sync: click to preview and confirm sync"
-            elif meta.get("finished_at") and not meta.get("ok") and meta.get("error_kind") not in ("cancelled", "stopped"):
-                tip = "Jiten Sync: last sync failed. Click to retry."
-            elif meta.get("config_problems") or meta.get("missing_decks"):
-                tip = "Sync reviews to Jiten (a deck or field changed. Open Tools → Jiten → Settings to fix)"
-            elif meta.get("ok") and meta.get("finished_at"):
-                from .sync.ui import _local_time
-
-                tip = f"Sync reviews to Jiten (last synced {_local_time(meta['finished_at'])})"
-        links.append(
-            toolbar.create_link(
-                "jiten_sync",
-                "Jiten Sync",
-                _safe(_on_toolbar_sync),
-                tip=tip,
-                id="jiten_sync",
-            )
+        tip = _jiten_sync_tooltip(settings)
+        link_html = toolbar.create_link(
+            "jiten_sync",
+            "Jiten Sync",
+            _safe(_on_toolbar_sync),
+            tip=tip,
+            id="jiten_sync",
         )
+        if _jiten_sync_pending(settings):
+            link_html = _add_normal_sync_class(link_html)
+        links.append(link_html)
     if settings.setup_done and settings.importer.enabled and settings.importer.show_toolbar_button:
         links.append(
             toolbar.create_link(
@@ -637,6 +730,10 @@ def _refresh_toolbar() -> None:
     toolbar = getattr(_mw, "toolbar", None)
     if toolbar is not None and _mw.col is not None and not _uninstalling:
         toolbar.draw()
+        if hasattr(toolbar, "redraw"):
+            toolbar.redraw()
+        elif hasattr(toolbar, "update_sync_status"):
+            toolbar.update_sync_status()
 
 
 def _refresh_menu() -> None:
@@ -724,6 +821,17 @@ def _on_deck_browser_render(deck_browser: Any, content: Any) -> None:
         _coverage.on_deck_browser_render(deck_browser, content)
 
 
+def _ensure_deck_render_hook_last() -> None:
+    if _deck_render_hook is None:
+        return
+    hook = gui_hooks.deck_browser_will_render_content
+    try:
+        hook.remove(_deck_render_hook)
+    except Exception:
+        pass
+    hook.append(_deck_render_hook)
+
+
 def _on_card_will_show(text: str, card: Any, kind: str) -> str:
     if _card_info is not None and not _anki_closing():
         if _card_info_active or _preview_settings is not None or _card_info.has_active_audio:
@@ -756,6 +864,16 @@ def _on_operation_did_execute(changes: Any, _handler: Any) -> None:
 def _on_deck_imported(link: Any) -> None:
     if _coverage is not None:
         _coverage.on_deck_imported(link)
+    if _card_info is not None:
+        _card_info.invalidate_note_word_ids()
+
+
+def _on_coverage_refreshed(tab: str, manual: bool) -> None:
+    if _importer is None or _anki_closing():
+        return
+    _importer.maybe_check_study_updates_in_background(force=manual)
+    if tab != "in_anki":
+        _importer.maybe_check_updates_in_background()
 
 
 def _on_js_message(handled: tuple[bool, Any], message: str, context: Any) -> tuple[bool, Any]:
@@ -770,11 +888,13 @@ def _on_js_message(handled: tuple[bool, Any], message: str, context: Any) -> tup
 
 
 def _on_profile_open() -> None:
-    global _profile_gen
+    global _profile_gen, _sync_dirty
     if _uninstalling:
         return
     _profile_gen += 1
+    _sync_dirty = False
     _problems_shown.clear()
+    _ensure_deck_render_hook_last()
     settings = load_settings()
     _sync_hot_hook_flags(settings)
     if _coverage is not None:
@@ -807,8 +927,9 @@ def _on_profile_open() -> None:
 
 
 def _on_profile_close() -> None:
-    global _profile_gen, _preview_settings, _card_info_active
+    global _profile_gen, _preview_settings, _card_info_active, _sync_dirty
     _profile_gen += 1
+    _sync_dirty = False
     _preview_settings = None
     if _uninstalling:
         _card_info_active = False
@@ -843,7 +964,7 @@ def _on_addons_will_delete(_dialog_obj: Any, ids: list[str]) -> None:
 
 
 def setup(mw: Any) -> None:
-    global _store, _runner, _auto, _backup, _coverage, _importer, _card_info, _deck_tools
+    global _store, _runner, _auto, _backup, _coverage, _importer, _card_info, _deck_tools, _deck_render_hook
     global _menu, _sync_action, _import_action, _refresh_cov_action, _suspend_known_action, _reorder_freq_action, _menu_separator
 
     store = SnapshotStore(STATE_FILE)
@@ -861,6 +982,7 @@ def setup(mw: Any) -> None:
         should_continue=lambda: _auto.should_continue() if _auto else True,
         confirm=_confirm,
         get_session_token=lambda: _profile_gen,
+        get_note_word_ids=imported_store.note_word_ids_map,
     )
     _auto = AutoSync(
         _runner,
@@ -911,6 +1033,7 @@ def setup(mw: Any) -> None:
             if _importer is not None
             else None
         ),
+        on_refreshed=lambda tab, manual: _on_coverage_refreshed(tab, manual),
     )
     _importer = ImporterController(
         mw=mw,
@@ -919,6 +1042,7 @@ def setup(mw: Any) -> None:
         save_settings=save_settings,
         get_profile_gen=lambda: _profile_gen,
         anki_closing=_anki_closing,
+        anki_syncing=lambda: bool(_auto.anki_syncing) if _auto is not None else False,
         open_settings=lambda: open_settings(initial_tab="importer"),
         run_background=_background,
         schedule=_schedule,
@@ -926,8 +1050,14 @@ def setup(mw: Any) -> None:
         get_profile_name=_profile_name,
         imported_store=imported_store,
         on_deck_imported=_on_deck_imported,
-        on_deck_unlinked=_coverage.on_deck_unlinked,
-        on_link_updated=lambda: _coverage.redraw_deck_browser() if _coverage is not None else None,
+        on_deck_unlinked=lambda: (
+            _coverage.on_deck_unlinked() if _coverage is not None else None,
+            _card_info.invalidate_note_word_ids() if _card_info is not None else None,
+        ),
+        on_link_updated=lambda: (
+            _coverage.redraw_deck_browser() if _coverage is not None else None,
+            _card_info.invalidate_note_word_ids() if _card_info is not None else None,
+        ),
         get_cached_coverage_deck=lambda jiten_did: (
             _coverage.get_cached_in_anki_deck(jiten_did) if _coverage is not None else None
         ),
@@ -944,6 +1074,7 @@ def setup(mw: Any) -> None:
         notify=_tip,
         run_background=_background,
         schedule=_schedule,
+        get_note_word_ids=lambda: imported_store.note_word_ids_map(_profile_name()),
     )
     _deck_tools = DeckToolsController(
         mw=mw,
@@ -974,12 +1105,26 @@ def setup(mw: Any) -> None:
     )
 
     gui_hooks.sync_will_start.append(_safe(_auto.sync_will_start))
-    gui_hooks.sync_did_finish.append(_safe(_auto.sync_did_finish))
+    gui_hooks.sync_did_finish.append(
+        _safe(
+            lambda: (
+                _auto.sync_did_finish() if _auto is not None else None,
+                _importer.on_anki_sync_finished() if _importer is not None else None,
+            )
+        )
+    )
     gui_hooks.state_did_change.append(_safe(_on_state_change))
     gui_hooks.profile_did_open.append(_safe(_on_profile_open))
     gui_hooks.profile_will_close.append(_safe(_on_profile_close))
     gui_hooks.top_toolbar_did_init_links.append(_safe(_on_toolbar_init))
-    gui_hooks.deck_browser_will_render_content.append(_safe(_on_deck_browser_render))
+    if hasattr(gui_hooks, "top_toolbar_did_redraw"):
+        gui_hooks.top_toolbar_did_redraw.append(_safe(_update_toolbar_sync_color))
+    if hasattr(gui_hooks, "reviewer_did_answer_card"):
+        gui_hooks.reviewer_did_answer_card.append(_safe(_on_reviewer_did_answer_card))
+    _deck_render_hook = _safe(_on_deck_browser_render)
+    gui_hooks.deck_browser_will_render_content.append(_deck_render_hook)
+    if hasattr(gui_hooks, "main_window_did_init"):
+        gui_hooks.main_window_did_init.append(_safe(_ensure_deck_render_hook_last))
     gui_hooks.card_will_show.append(_safe_filter(_on_card_will_show))
     gui_hooks.webview_did_receive_js_message.append(_safe_filter(_on_js_message))
     if hasattr(gui_hooks, "browser_will_show_context_menu"):

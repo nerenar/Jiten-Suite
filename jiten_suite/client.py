@@ -390,6 +390,7 @@ class MediaDeck:
     study_deck_type: int | None = None
     study_deck_type_label: str = ""
     media_list_status: int | None = None
+    building: bool = False
 
     @property
     def total_coverage(self) -> float:
@@ -557,6 +558,7 @@ class MediaDeck:
             study_deck_id=study_id,
             study_deck_type=deck_type,
             study_deck_type_label=STUDY_DECK_TYPE_LABELS.get(deck_type, "Study deck"),
+            building=bool(item.get("building", False)),
         )
 
 

@@ -157,9 +157,17 @@ class RevertResult:
 class WordLookup:
     """Per-scan field mappings, embedded IDs and cached Jiten matches for Deck Tools."""
 
-    def __init__(self, col: Any, settings: Settings, store: SnapshotStore | None, now: float):
+    def __init__(
+        self,
+        col: Any,
+        settings: Settings,
+        store: SnapshotStore | None,
+        now: float,
+        note_word_ids: dict[int, tuple[int, int]] | None = None,
+    ):
         self.col = col
         self.settings = settings
+        self._note_word_ids: dict[int, tuple[int, int]] = dict(note_word_ids) if note_word_ids else {}
         self._fields: dict[int, list[str]] = {}
         self._children: dict[int, set[int]] = {}
         self._missing: dict[bool, set[tuple[str, str]]] = {False: set(), True: set()}
@@ -169,7 +177,14 @@ class WordLookup:
             for parse in (False, True)
         }
 
-    def extract(self, did: int, mid: int, raw_flds: str) -> tuple[str, str, bool, tuple[int, int] | None]:
+    def extract(
+        self,
+        did: int,
+        mid: int,
+        raw_flds: str,
+        *,
+        note_id: int = 0,
+    ) -> tuple[str, str, bool, tuple[int, int] | None]:
         if mid not in self._fields:
             model = self.col.models.get(mid)
             self._fields[mid] = self.col.models.field_names(model) if model else []
@@ -177,6 +192,8 @@ class WordLookup:
         _, mapping = find_sync_mapping(self.col, did, mid, self.settings, deck_children_cache=self._children)
         word, reading, parse = extract_word_and_reading(self._fields[mid], fields, mapping=mapping)
         hit = extract_jiten_word_id(fields)
+        if hit is None and note_id > 0:
+            hit = self._note_word_ids.get(note_id)
         if hit is None and word:
             pair = (word, reading)
             if pair in self._cached[parse]:
@@ -197,6 +214,7 @@ def collect_new_deck_cards(
     *,
     include_subdecks: bool = True,
     now: float | None = None,
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
 ) -> DeckNewScan:
     """Scans all unreviewed new cards (queue == 0, type == 0) in a deck on the main thread."""
     ts = time.time() if now is None else now
@@ -214,10 +232,10 @@ def collect_new_deck_cards(
         *deck_ids,
     )
 
-    lookup = WordLookup(col, settings, store, ts)
+    lookup = WordLookup(col, settings, store, ts, note_word_ids=note_word_ids)
     candidates: list[NewCardCandidate] = []
     for cid, nid, did, mid, raw_flds in rows:
-        word, reading, parse_words, hit = lookup.extract(int(did), int(mid), raw_flds)
+        word, reading, parse_words, hit = lookup.extract(int(did), int(mid), raw_flds, note_id=int(nid))
         if not word and hit is None:
             continue
         candidates.append(NewCardCandidate(

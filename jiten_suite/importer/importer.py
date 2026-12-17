@@ -39,6 +39,7 @@ class ImportResult:
     added_note_ids: list[int] = field(default_factory=list)
     added_word_keys: list[str] = field(default_factory=list)
     added_note_hashes: dict[int, str] = field(default_factory=dict)
+    added_note_word_ids: dict[int, tuple[int, int]] = field(default_factory=dict)
     sync_status: str = ""
     sync_message: str = ""
 
@@ -466,8 +467,9 @@ def import_apkg_into_collection(
 
     added_word_keys: list[str] = []
     added_note_hashes: dict[int, str] = {}
+    added_note_word_ids: dict[int, tuple[int, int]] = {}
     if added_note_ids and hasattr(col, "db"):
-        from .updater import extract_note_keys, note_content_hash
+        from .updater import extract_note_keys, note_content_hash, parse_id_key
 
         seen_keys: set[str] = set()
         fnames_cache: dict[int, list[str]] = {}
@@ -488,6 +490,9 @@ def import_apkg_into_collection(
                         fnames_cache[mid_i] = list(col.models.field_names(model)) if model else []
                     values = flds_s.split("\x1f")
                     ikey, tkey, _word, _reading = extract_note_keys(fnames_cache[mid_i], values)
+                    pair = parse_id_key(ikey)
+                    if pair is not None:
+                        added_note_word_ids[nid_i] = pair
                     for key in (ikey, tkey):
                         if key and key not in seen_keys:
                             seen_keys.add(key)
@@ -509,6 +514,7 @@ def import_apkg_into_collection(
         added_note_ids=added_note_ids,
         added_word_keys=added_word_keys,
         added_note_hashes=added_note_hashes,
+        added_note_word_ids=added_note_word_ids,
     )
 
 
@@ -536,7 +542,12 @@ def detect_lapis_fields(field_names: list[str]) -> tuple[str, int, str, int]:
     return field_names[word_ord], word_ord, field_names[reading_ord], reading_ord
 
 
-def build_note_type_mapping(col: Any, mid: int) -> NoteTypeMapping | None:
+def build_note_type_mapping(
+    col: Any,
+    mid: int,
+    *,
+    custom_field_map: dict[str, str] | None = None,
+) -> NoteTypeMapping | None:
     """Builds a Jiten Sync NoteTypeMapping from an imported Anki note type."""
     model = col.models.get(mid)
     if not isinstance(model, dict):
@@ -545,7 +556,21 @@ def build_note_type_mapping(col: Any, mid: int) -> NoteTypeMapping | None:
     field_names = [str(f.get("name", "")) for f in flds if isinstance(f, dict)]
     if not field_names:
         return None
-    word_field, word_ord, reading_field, reading_ord = detect_lapis_fields(field_names)
+    parse_words = False
+    if custom_field_map:
+        from .field_map_ui import sync_fields_from_field_map
+
+        word_field, reading_field, parse_words = sync_fields_from_field_map(custom_field_map)
+        if word_field in field_names:
+            word_ord = field_names.index(word_field)
+            reading_ord = field_names.index(reading_field) if reading_field in field_names else -1
+            if reading_ord < 0:
+                reading_field = ""
+                parse_words = True
+        else:
+            word_field, word_ord, reading_field, reading_ord = detect_lapis_fields(field_names)
+    else:
+        word_field, word_ord, reading_field, reading_ord = detect_lapis_fields(field_names)
     tmpls = model.get("tmpls") or []
     template_name = str(tmpls[0].get("name", "Card 1")) if tmpls and isinstance(tmpls[0], dict) else "Card 1"
     return NoteTypeMapping(
@@ -555,7 +580,7 @@ def build_note_type_mapping(col: Any, mid: int) -> NoteTypeMapping | None:
         reading_field=reading_field,
         template_ord=0,
         template_name=template_name,
-        parse_words=False,
+        parse_words=parse_words,
         word_ord=word_ord,
         reading_ord=reading_ord,
     )
@@ -570,6 +595,7 @@ def register_deck_with_sync(
     get_settings: Callable[[], Settings],
     save_settings: Callable[[Settings], None],
     new_deck: bool = False,
+    custom_field_map: dict[str, str] | None = None,
 ) -> SyncRegistrationResult:
     """Adds an imported deck directly to Jiten Suite's Sync settings.
 
@@ -587,7 +613,7 @@ def register_deck_with_sync(
 
     mappings: dict[int, NoteTypeMapping] = {}
     for mid in note_type_ids:
-        mapped = build_note_type_mapping(col, mid)
+        mapped = build_note_type_mapping(col, mid, custom_field_map=custom_field_map)
         if mapped is not None:
             mappings[int(mid)] = mapped
     if not mappings:
@@ -609,11 +635,21 @@ def register_deck_with_sync(
 
     if covering is not None:
         added_mapping = False
+        conflicts: list[str] = []
         for mid, mapped in mappings.items():
-            if mid not in covering.note_types:
+            existing = covering.note_types.get(mid)
+            if existing is None:
                 covering.note_types[mid] = mapped
                 added_mapping = True
+            elif existing.word_field and mapped.word_field and existing.word_field != mapped.word_field:
+                nt_label = existing.name or mapped.name or f"note type #{mid}"
+                conflicts.append(f'{nt_label} (Sync uses "{existing.word_field}")')
         if not added_mapping:
+            if conflicts:
+                return SyncRegistrationResult(
+                    "conflict",
+                    f"Jiten Sync field mismatch for {', '.join(conflicts)}. Update it in Jiten Sync settings if needed.",
+                )
             parent_label = covering.deck_name or deck_name
             if int(covering.deck_id) != int(deck_id):
                 return SyncRegistrationResult(

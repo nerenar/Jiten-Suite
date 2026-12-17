@@ -290,6 +290,25 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
         self.assertEqual(cache.get("a", now=106.0), (True, 1))
         self.assertEqual(cache.get("a", now=111.0), (False, None))
 
+    def test_session_cache_remove_where_and_personal_invalidation(self) -> None:
+        from jiten_suite.client import AUTH_ONLY_SOURCES
+
+        cache = SessionCache(max_entries=10, ttl_seconds=60.0)
+        cache.set("list:catalog:acc:{}", "cat", now=10.0)
+        cache.set("list:study_decks:acc:{}", "study", now=10.0)
+        cache.set("list:ongoing:acc:{}", "ong", now=10.0)
+        cache.set("study_count:5:key", 42, now=10.0)
+        cache.set("detail:acc:101", "det", now=10.0)
+
+        prefixes = tuple(f"list:{src}:" for src in AUTH_ONLY_SOURCES) + ("study_count:",)
+        removed = cache.remove_where(lambda key: key.startswith(prefixes))
+        self.assertEqual(removed, 3)
+        self.assertEqual(cache.get("list:catalog:acc:{}", now=11.0), (True, "cat"))
+        self.assertEqual(cache.get("detail:acc:101", now=11.0), (True, "det"))
+        self.assertEqual(cache.get("list:study_decks:acc:{}", now=11.0), (False, None))
+        self.assertEqual(cache.get("list:ongoing:acc:{}", now=11.0), (False, None))
+        self.assertEqual(cache.get("study_count:5:key", now=11.0), (False, None))
+
     def test_imported_deck_store_tracks_live_decks_and_prunes_deleted(self) -> None:
         from types import SimpleNamespace
         from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore

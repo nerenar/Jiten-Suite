@@ -1397,8 +1397,8 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.addCleanup(dlg.close)
         QApplication.processEvents()
         self.assertFalse(dlg.remove_check.isHidden())
-        self.assertIn("untouched new card", dlg.remove_check.text())
-        self.assertIn("Skipped 1 previously deleted card", dlg.status_label.text())
+        self.assertIn("untouched new note", dlg.remove_check.text())
+        self.assertIn("Skipped 1 previously deleted note", dlg.status_label.text())
         dlg.remove_check.setChecked(True)
         dlg.remove_check.setChecked(False)
         dlg.reject()
@@ -1594,6 +1594,45 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             dlg._link_clicked()
             self.assertEqual(link_calls, [(10, 30, "My Bake Deck", None)])
             self.assertEqual(notices, ["Linked to My Bake Deck."])
+
+    def test_field_mapping_dialog_defaults_blank_and_validates(self):
+        from jiten_suite.importer.field_map_ui import FieldMappingDialog
+
+        dlg = FieldMappingDialog(
+            None,
+            notetype_name="NHK Custom",
+            anki_fields=["Word", "Meaning", "Notes"],
+            initial_map=None,
+        )
+        self.addCleanup(dlg.close)
+        # Never auto-guesses fields on first open; no error shown until user tries to save.
+        self.assertEqual(dlg.current_map(), {})
+        self.assertEqual(dlg.save_btn.text(), "Save")
+        self.assertEqual(dlg.status_label.text(), "")
+
+        # Clicking Save without a word field mapped shows error and grows dialog without squashing combos.
+        initial_h = dlg.height()
+        meaning_combo = dlg._combos["Meaning"]
+        meaning_combo.setCurrentIndex(meaning_combo.findData("MainDefinition"))
+        dlg._on_save()
+        self.assertEqual(dlg.result_map, {})
+        self.assertIn("before saving", dlg.status_label.text())
+        self.assertGreater(dlg.height(), initial_h)
+        for combo in dlg._combos.values():
+            self.assertGreaterEqual(combo.sizeHint().height(), 18)
+
+        # Mapping Expression to a non-first field clears error and shows the first-field note.
+        notes_combo = dlg._combos["Notes"]
+        notes_combo.setCurrentIndex(notes_combo.findData("Expression"))
+        self.assertIn("first field", dlg.status_label.text())
+
+        # Mapping Expression to the first field clears the first-field warning and saves cleanly.
+        notes_combo.setCurrentIndex(0)
+        word_combo = dlg._combos["Word"]
+        word_combo.setCurrentIndex(word_combo.findData("Expression"))
+        self.assertEqual(dlg.status_label.text(), "")
+        dlg._on_save()
+        self.assertEqual(dlg.result_map, {"Word": "Expression", "Meaning": "MainDefinition"})
 
 
 if __name__ == "__main__":

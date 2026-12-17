@@ -72,6 +72,12 @@ from ..qt_helpers import (
     status_color as _status_color,
     wrap_label as _wrap,
 )
+from .field_map_ui import (
+    FieldMappingDialog,
+    clean_field_map_for_notetype,
+    field_map_has_word,
+    is_default_jiten_notetype,
+)
 from ..settings import (
     DEFAULT_GLOBAL_MAX_FREQ,
     DEFAULT_GLOBAL_MIN_FREQ,
@@ -97,6 +103,8 @@ _ORIENT_HORIZONTAL = _enum(Qt, "Orientation", "Horizontal")
 _ALIGN_CENTER = _enum(Qt, "AlignmentFlag", "AlignCenter")
 _ALIGN_RIGHT = _enum(Qt, "AlignmentFlag", "AlignRight")
 _ALIGN_VCENTER = _enum(Qt, "AlignmentFlag", "AlignVCenter")
+_FIELDS_AT_HINT = _enum(QFormLayout, "FieldGrowthPolicy", "FieldsStayAtSizeHint")
+_ADJUST_TO_CONTENTS = _enum(QComboBox, "SizeAdjustPolicy", "AdjustToContents")
 _ROLE_WINDOW = _enum(QPalette, "ColorRole", "Window")
 _KEEP_ASPECT = _enum(Qt, "AspectRatioMode", "KeepAspectRatio")
 _SMOOTH_TRANSFORM = _enum(Qt, "TransformationMode", "SmoothTransformation")
@@ -487,6 +495,7 @@ class _LinkDeckDialog(QDialog):
         layout.addWidget(prompt)
 
         self.deck_combo = QComboBox()
+        self.deck_combo.setMaxVisibleItems(20)
         for deck_id, deck_name in decks:
             self.deck_combo.addItem(deck_name, int(deck_id))
         if 0 <= initial_index < len(decks):
@@ -595,6 +604,8 @@ class ImporterDialog(QDialog):
         on_get_study_link: Callable[[int], Any] | None = None,
         on_open_update: Callable[[Any, MediaDeck | None], None] | None = None,
         on_get_linked_ids: Callable[[], set[int]] | None = None,
+        on_list_notetypes: Callable[[], list[tuple[int, str, list[str]]]] | None = None,
+        on_save_notetype_map: Callable[[int, dict[str, str]], None] | None = None,
         on_notify: Callable[[str, int], None] | None = None,
         initial_search: str = "",
         preferred_link_deck_id: int | None = None,
@@ -618,7 +629,21 @@ class ImporterDialog(QDialog):
         self.on_get_study_link = on_get_study_link
         self.on_open_update = on_open_update
         self.on_get_linked_ids = on_get_linked_ids
+        self.on_list_notetypes = on_list_notetypes
+        self.on_save_notetype_map = on_save_notetype_map
         self.on_notify = on_notify
+        self._notetypes: list[tuple[int, str, list[str]]] = (
+            list(on_list_notetypes()) if on_list_notetypes is not None else []
+        )
+        self._notetype_by_id: dict[int, tuple[str, list[str]]] = {
+            mid: (name, fields) for mid, name, fields in self._notetypes
+        }
+        self._saved_notetype_maps: dict[str, dict[str, str]] = {
+            str(k): dict(v) for k, v in settings.importer.custom_note_type_maps.items()
+        }
+        self._selected_notetype_id: int | None = None
+        self._selected_field_map: dict[str, str] = {}
+        self._updating_notetype_ui = False
 
         self.setWindowTitle("Import from Jiten")
         self.setMinimumSize(800, 540)
@@ -809,6 +834,7 @@ class ImporterDialog(QDialog):
         filter_row.addWidget(self.search_edit, 1)
 
         self.media_combo = QComboBox()
+        self.media_combo.setMaxVisibleItems(20)
         self.media_combo.addItem("All media", None)
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
             self.media_combo.addItem(mt_label, mt_id)
@@ -955,6 +981,7 @@ class ImporterDialog(QDialog):
         sub_row = QHBoxLayout()
         sub_row.setSpacing(6)
         self.subdeck_combo = QComboBox()
+        self.subdeck_combo.setMaxVisibleItems(20)
         self.subdeck_combo.currentIndexChanged.connect(self._on_subdeck_changed)
         sub_row.addWidget(self.subdeck_combo, 1)
         self.load_subdecks_btn = QPushButton("Load subdecks")
@@ -990,7 +1017,9 @@ class ImporterDialog(QDialog):
         self.manual_panel = QWidget()
         manual_form = QFormLayout(self.manual_panel)
         manual_form.setContentsMargins(0, 0, 0, 0)
+        manual_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.manual_type_combo = QComboBox()
+        self.manual_type_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         for dtype, dlabel in MANUAL_DOWNLOAD_TYPE_LABELS:
             self.manual_type_combo.addItem(dlabel, dtype)
         self.manual_type_combo.currentIndexChanged.connect(self._on_manual_type_changed)
@@ -1018,7 +1047,9 @@ class ImporterDialog(QDialog):
         self.occ_panel = QWidget()
         occ_form = QFormLayout(self.occ_panel)
         occ_form.setContentsMargins(0, 0, 0, 0)
+        occ_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.occ_op_combo = QComboBox()
+        self.occ_op_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         self.occ_op_combo.addItem("At least (≥)", "gte")
         self.occ_op_combo.addItem("At most (≤)", "lte")
         self.occ_op_combo.currentIndexChanged.connect(self._on_option_changed)
@@ -1033,6 +1064,7 @@ class ImporterDialog(QDialog):
         self.target_panel = QWidget()
         target_form = QFormLayout(self.target_panel)
         target_form.setContentsMargins(0, 0, 0, 0)
+        target_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.target_pct_spin = QDoubleSpinBox()
         self.target_pct_spin.setRange(1.0, 100.0)
         self.target_pct_spin.setSingleStep(1.0)
@@ -1043,12 +1075,14 @@ class ImporterDialog(QDialog):
 
         self.start_from_known_check = QCheckBox("Start from my mature coverage")
         self.start_from_known_check.toggled.connect(self._on_start_from_known_toggled)
-        target_form.addRow("", self.start_from_known_check)
+        target_form.addRow(self.start_from_known_check)
         strat_layout.addWidget(self.target_panel)
 
         order_form = QFormLayout()
         order_form.setContentsMargins(0, 0, 0, 0)
+        order_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.order_combo = QComboBox()
+        self.order_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         for oid, olabel in DECK_ORDER_LABELS:
             self.order_combo.addItem(olabel, oid)
         self.order_combo.currentIndexChanged.connect(self._on_order_changed)
@@ -1056,6 +1090,8 @@ class ImporterDialog(QDialog):
 
         self._freq_source_label = QLabel("Frequency source")
         self.freq_source_combo = QComboBox()
+        self.freq_source_combo.setMaxVisibleItems(20)
+        self.freq_source_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         self.freq_source_combo.addItem("Global", None)
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
             self.freq_source_combo.addItem(mt_label, mt_id)
@@ -1094,7 +1130,7 @@ class ImporterDialog(QDialog):
         opt_layout.addWidget(self.known_auto_note)
         body_layout.addWidget(opt_group)
 
-        dest_group = QGroupBox("Anki destination")
+        dest_group = QGroupBox("Anki options")
         dest_group.setObjectName("jimp-group")
         self._dest_group = dest_group
         dest_layout = QVBoxLayout(dest_group)
@@ -1105,15 +1141,56 @@ class ImporterDialog(QDialog):
         self.use_parent_check.toggled.connect(self._on_parent_changed)
         self.parent_edit = QLineEdit()
         self.parent_edit.setPlaceholderText("Jiten")
+        self.parent_edit.setMinimumWidth(140)
+        self.parent_edit.setMaximumWidth(260)
         self.parent_edit.textChanged.connect(self._update_destination_preview)
         parent_row.addWidget(self.use_parent_check)
-        parent_row.addWidget(self.parent_edit, 1)
+        parent_row.addWidget(self.parent_edit)
+        parent_row.addStretch(1)
         dest_layout.addLayout(parent_row)
 
         self.dest_preview_label = _wrap("")
         self.dest_preview_label.setTextFormat(_PLAIN_TEXT)
         self.dest_preview_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
         dest_layout.addWidget(self.dest_preview_label)
+
+        self._notetype_box = QWidget()
+        nt_outer = QVBoxLayout(self._notetype_box)
+        nt_outer.setContentsMargins(0, 2, 0, 0)
+        nt_outer.setSpacing(3)
+        nt_row = QHBoxLayout()
+        nt_row.setContentsMargins(0, 0, 0, 0)
+        nt_row.setSpacing(6)
+        nt_row.addWidget(QLabel("Note type:"))
+        self.notetype_combo = QComboBox()
+        self.notetype_combo.setMaxVisibleItems(20)
+        self.notetype_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
+        self.notetype_combo.setMinimumWidth(140)
+        self.notetype_combo.setMaximumWidth(260)
+        self.notetype_combo.addItem("Jiten default", None)
+        custom_notetypes_shown = 0
+        for mid, name, _fields in self._notetypes:
+            if is_default_jiten_notetype(name):
+                continue
+            self.notetype_combo.addItem(name, mid)
+            custom_notetypes_shown += 1
+        self.notetype_combo.currentIndexChanged.connect(self._on_notetype_changed)
+        nt_row.addWidget(self.notetype_combo)
+        self.map_fields_btn = QPushButton("Map fields…")
+        self.map_fields_btn.setObjectName("jimp-secondary")
+        self.map_fields_btn.setAutoDefault(False)
+        self.map_fields_btn.setDefault(False)
+        self.map_fields_btn.clicked.connect(self._on_map_fields_clicked)
+        nt_row.addWidget(self.map_fields_btn)
+        nt_row.addStretch(1)
+        nt_outer.addLayout(nt_row)
+        self.notetype_hint_label = _wrap("")
+        self.notetype_hint_label.setTextFormat(_PLAIN_TEXT)
+        self.notetype_hint_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
+        nt_outer.addWidget(self.notetype_hint_label)
+        self._notetype_box.setVisible(custom_notetypes_shown > 0)
+        self._sync_notetype_controls()
+        dest_layout.addWidget(self._notetype_box)
 
         self.add_sync_check = QCheckBox("Add imported deck to Jiten Sync")
         self.add_sync_check.setToolTip(
@@ -1131,14 +1208,12 @@ class ImporterDialog(QDialog):
         line.setFrameShape(_HLINE)
         outer.addWidget(line)
 
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(8)
         self.count_label = _wrap("Preview: -")
         self.count_label.setTextFormat(_PLAIN_TEXT)
         self.count_label.setStyleSheet("font-weight: 600;")
-        outer.addWidget(self.count_label)
-
-        footer_row = QHBoxLayout()
-        footer_row.setSpacing(8)
-        footer_row.addStretch(1)
+        footer_row.addWidget(self.count_label, 1)
 
         self.link_btn = QPushButton("Link existing deck…")
         self.link_btn.setObjectName("jimp-secondary")
@@ -2086,7 +2161,7 @@ class ImporterDialog(QDialog):
             self.on_count(deck_id, payload, done)
 
     def _set_count_display(self, count: int) -> None:
-        word = "card" if count == 1 else "cards"
+        word = "word" if count == 1 else "words"
         self.count_label.setText(f"Preview: {count:,} {word}")
         self._sync_import_button()
 
@@ -2145,15 +2220,26 @@ class ImporterDialog(QDialog):
             return False
         return t.study_deck_id is None or t.study_deck_type == STUDY_DECK_TYPE_MEDIA
 
+    def _is_known_empty_target(self) -> bool:
+        target = self._selected_target
+        if target is None or target.media_list_status is not None:
+            return False
+        return target.unique_word_count <= 0 and target.word_count <= 0
+
     def _sync_import_button(self) -> None:
         has_target = not self._busy_import and self._selected_target is not None
         linkable = has_target and self._is_target_linkable()
         self.link_btn.setVisible(self._is_target_linkable() if self._selected_target is not None else True)
         self.link_btn.setEnabled(linkable)
-        enabled = has_target and (self._current_count is None or self._current_count > 0)
+        if not has_target or self._is_known_empty_target():
+            enabled = False
+        else:
+            enabled = self._current_count is None or self._current_count > 0
         self.import_btn.setEnabled(enabled)
         self.deck_list.setEnabled(not self._busy_import)
         self.subdeck_combo.setEnabled(not self._busy_import)
+        self.notetype_combo.setEnabled(not self._busy_import)
+        self.map_fields_btn.setEnabled(not self._busy_import)
         for key, btn in self._source_buttons.items():
             can_use = key not in AUTH_ONLY_SOURCES or self._has_key()
             btn.setEnabled(not self._busy_import and can_use)
@@ -2429,6 +2515,12 @@ class ImporterDialog(QDialog):
         study_id = self._selected_target.study_deck_id
         list_status = self._selected_target.media_list_status
         linkable = self._is_target_linkable()
+        nt_kwargs: dict[str, Any] = {}
+        if self._selected_notetype_id is not None and field_map_has_word(self._selected_field_map):
+            nt_kwargs = {
+                "target_notetype_id": self._selected_notetype_id,
+                "custom_field_map": dict(self._selected_field_map),
+            }
         if list_status is not None:
             self.on_import(
                 self._selected_target.deck_id,
@@ -2442,6 +2534,7 @@ class ImporterDialog(QDialog):
                 on_done,
                 media_list_status=list_status,
                 link_media_deck=False,
+                **nt_kwargs,
             )
         elif study_id is not None:
             self.on_import(
@@ -2458,6 +2551,7 @@ class ImporterDialog(QDialog):
                 link_media_deck=linkable,
                 unique_word_count=self._selected_target.unique_word_count,
                 children_deck_count=self._selected_target.children_deck_count,
+                **nt_kwargs,
             )
         else:
             self.on_import(
@@ -2472,7 +2566,86 @@ class ImporterDialog(QDialog):
                 on_done,
                 unique_word_count=self._selected_target.unique_word_count,
                 children_deck_count=self._selected_target.children_deck_count,
+                **nt_kwargs,
             )
+
+    def _sync_notetype_controls(self) -> None:
+        if self._selected_notetype_id is None:
+            self.map_fields_btn.setVisible(False)
+            self.notetype_hint_label.setVisible(False)
+            return
+        self.map_fields_btn.setVisible(True)
+        count = len(self._selected_field_map)
+        noun = "field" if count == 1 else "fields"
+        self.notetype_hint_label.setText(f"Custom note type: {count} {noun} mapped from Jiten.")
+        self.notetype_hint_label.setVisible(True)
+
+    def _revert_notetype_combo(self) -> None:
+        self._updating_notetype_ui = True
+        try:
+            idx = self.notetype_combo.findData(self._selected_notetype_id)
+            self.notetype_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._updating_notetype_ui = False
+
+    def _open_field_mapper_for(self, mid: int, initial_map: dict[str, str] | None) -> dict[str, str] | None:
+        info = self._notetype_by_id.get(mid)
+        if info is None:
+            return None
+        nt_name, nt_fields = info
+        dlg = FieldMappingDialog(
+            self,
+            notetype_name=nt_name,
+            anki_fields=nt_fields,
+            initial_map=initial_map,
+            for_existing_deck=False,
+        )
+        if dlg.exec():
+            return dict(dlg.result_map)
+        return None
+
+    def _on_notetype_changed(self, _index: int = 0) -> None:
+        if self._updating_notetype_ui or self._busy_import:
+            return
+        chosen = self.notetype_combo.currentData()
+        if chosen is None:
+            self._selected_notetype_id = None
+            self._selected_field_map = {}
+            self._sync_notetype_controls()
+            return
+        mid = int(chosen)
+        info = self._notetype_by_id.get(mid)
+        if info is None:
+            return
+        _nt_name, nt_fields = info
+        raw_saved = self._saved_notetype_maps.get(str(mid)) or {}
+        saved = clean_field_map_for_notetype(raw_saved, nt_fields)
+        if len(saved) == len(raw_saved) and field_map_has_word(saved):
+            self._selected_notetype_id = mid
+            self._selected_field_map = saved
+            self._sync_notetype_controls()
+            return
+        picked = self._open_field_mapper_for(mid, saved)
+        if picked is not None and field_map_has_word(picked):
+            self._selected_notetype_id = mid
+            self._selected_field_map = picked
+            self._saved_notetype_maps[str(mid)] = dict(picked)
+            if self.on_save_notetype_map is not None:
+                self.on_save_notetype_map(mid, picked)
+            self._sync_notetype_controls()
+        else:
+            self._revert_notetype_combo()
+
+    def _on_map_fields_clicked(self) -> None:
+        if self._busy_import or self._selected_notetype_id is None:
+            return
+        picked = self._open_field_mapper_for(self._selected_notetype_id, self._selected_field_map)
+        if picked is not None and field_map_has_word(picked):
+            self._selected_field_map = picked
+            self._saved_notetype_maps[str(self._selected_notetype_id)] = dict(picked)
+            if self.on_save_notetype_map is not None:
+                self.on_save_notetype_map(self._selected_notetype_id, picked)
+            self._sync_notetype_controls()
 
     def _stop_timers(self) -> None:
         self._search_timer.stop()

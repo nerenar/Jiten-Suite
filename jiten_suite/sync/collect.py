@@ -63,7 +63,12 @@ def prune_missing_decks(col: Any, settings: Settings) -> list[str]:
     return removed
 
 
-def scan(col: Any, settings: Settings) -> Scan:
+def scan(
+    col: Any,
+    settings: Settings,
+    *,
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+) -> Scan:
     result = Scan()
     unmapped_checks: list[tuple[str, str, str]] = []
     for index, deck in enumerate(settings.decks):
@@ -89,14 +94,14 @@ def scan(col: Any, settings: Settings) -> Scan:
                          for mid, m in deck.note_types.items() if mid not in broken]
         model_filters += [f"n.mid = {int(mid)}" for mid in broken]
         rows = col.db.all(
-            "select c.id, n.mid, c.ord, c.queue, c.type, n.flds,"
+            "select c.id, c.nid, n.mid, c.ord, c.queue, c.type, n.flds,"
             f" (select count(*) from revlog r where r.cid = c.id and {_RATED}),"
             f" (select max(r.id) from revlog r where r.cid = c.id and {_RATED}),"
             " (select max(r.id) from revlog r where r.cid = c.id and not (r.type = 3 and r.factor = 0))"
             " from cards c join notes n on n.id = c.nid"
             f" where (c.did in {deck_ids} or c.odid in {deck_ids}) and ({' or '.join(model_filters)})"
         )
-        for card_id, mid, ord_, queue, ctype, flds, rated, newest_rated, newest_any in rows:
+        for card_id, note_id, mid, ord_, queue, ctype, flds, rated, newest_rated, newest_any in rows:
             m = deck.note_types.get(mid)
             if m is None or card_id in result.current or card_id in result.held:
                 continue
@@ -108,6 +113,8 @@ def scan(col: Any, settings: Settings) -> Scan:
             raw_word = _at(values, word_pos)
             raw_reading = "" if m.parse_words else _at(values, reading_pos)
             embedded = extract_jiten_word_id(values)
+            if embedded is None and note_word_ids:
+                embedded = note_word_ids.get(int(note_id))
             content = content_hash(raw_word, raw_reading, embedded)
             klass = mapping.queue_class(queue, ctype)
             newest = newest_rated if rated else newest_any
@@ -272,7 +279,14 @@ def anki_day(col: Any) -> tuple[int, float]:
     return col.sched.today, mapping.day_start_from_cutoff(col.sched.day_cutoff)
 
 
-def build_chunk(col: Any, settings: Settings, current_scan: Scan, card_ids: list[int]) -> ChunkBuild:
+def build_chunk(
+    col: Any,
+    settings: Settings,
+    current_scan: Scan,
+    card_ids: list[int],
+    *,
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+) -> ChunkBuild:
     out = ChunkBuild()
     if not card_ids:
         return out
@@ -317,6 +331,8 @@ def build_chunk(col: Any, settings: Settings, current_scan: Scan, card_ids: list
         state = col.get_card(card.card_id).memory_state
         memory = (state.stability, state.difficulty) if state is not None else None
         embedded = extract_jiten_word_id(card.fields)
+        if embedded is None and note_word_ids:
+            embedded = note_word_ids.get(int(card.note_id))
         payload = mapping.build_payload(
             card,
             word,

@@ -72,6 +72,39 @@ def _clean_hash_map(value: object) -> dict[int, str]:
     return out
 
 
+def _clean_field_map(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        ak = str(k or "").strip()
+        jv = str(v or "").strip()
+        if ak and jv:
+            out[ak] = jv
+    return out
+
+
+def _clean_word_id_map(value: object) -> dict[int, tuple[int, int]]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[int, tuple[int, int]] = {}
+    for k, v in value.items():
+        try:
+            nid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if nid <= 0 or not isinstance(v, (list, tuple)) or len(v) < 2:
+            continue
+        try:
+            wid = int(v[0])
+            ridx = int(v[1])
+        except (TypeError, ValueError):
+            continue
+        if wid > 0 and 0 <= ridx <= 255:
+            out[nid] = (wid, ridx)
+    return out
+
+
 @dataclass
 class ImportedDeckLink:
     """Links an Anki deck ID to the Jiten media deck (or study deck) it was imported from."""
@@ -93,6 +126,9 @@ class ImportedDeckLink:
     imported_note_hashes: dict[int, str] = field(default_factory=dict)
     study_deck_id: int | None = None
     study_deck_title: str = ""
+    target_notetype_id: int | None = None
+    field_map: dict[str, str] = field(default_factory=dict)
+    imported_note_word_ids: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def is_study_deck(self) -> bool:
@@ -102,14 +138,35 @@ class ImportedDeckLink:
     def has_saved_options(self) -> bool:
         return isinstance(self.download_payload, dict) and bool(self.download_payload)
 
-    def has_update(self, unique_word_count: int, children_deck_count: int) -> bool:
+    @property
+    def has_custom_notetype(self) -> bool:
+        return bool(self.target_notetype_id and self.target_notetype_id > 0 and self.field_map)
+
+    @property
+    def needs_study_baseline(self) -> bool:
+        return bool(
+            self.is_study_deck
+            and self.has_saved_options
+            and not self.ignore_updates
+            and self.jiten_unique_word_count <= 0
+        )
+
+    def has_update(self, unique_word_count: int, children_deck_count: int = 0) -> bool:
         """Returns True when Jiten's current counts differ from both our baseline and any skipped state."""
-        if self.is_study_deck or self.ignore_updates or not self.has_saved_options:
-            return False
-        if self.jiten_unique_word_count <= 0 and self.jiten_children_count <= 0:
+        if self.ignore_updates or not self.has_saved_options:
             return False
         cur_u = max(0, int(unique_word_count or 0))
-        cur_c = max(0, int(children_deck_count or 0))
+        cur_c = 0 if self.is_study_deck else max(0, int(children_deck_count or 0))
+        if self.is_study_deck:
+            if self.jiten_unique_word_count <= 0 or cur_u <= 0:
+                return False
+            if cur_u == self.jiten_unique_word_count:
+                return False
+            if self.dismissed_unique_word_count is not None and cur_u == self.dismissed_unique_word_count:
+                return False
+            return True
+        if self.jiten_unique_word_count <= 0 and self.jiten_children_count <= 0:
+            return False
         if cur_u <= 0 and cur_c <= 0:
             return False
         if cur_u == self.jiten_unique_word_count and cur_c == self.jiten_children_count:
@@ -122,12 +179,12 @@ class ImportedDeckLink:
             return False
         return True
 
-    def update_change_label(self, unique_word_count: int, children_deck_count: int) -> str:
+    def update_change_label(self, unique_word_count: int, children_deck_count: int = 0) -> str:
         """Short human-readable description of what changed on Jiten since last import/update."""
         parts: list[str] = []
-        cur_c = max(0, int(children_deck_count or 0))
+        cur_c = 0 if self.is_study_deck else max(0, int(children_deck_count or 0))
         cur_u = max(0, int(unique_word_count or 0))
-        if cur_c != self.jiten_children_count and (self.jiten_children_count > 0 or cur_c > 0):
+        if not self.is_study_deck and cur_c != self.jiten_children_count and (self.jiten_children_count > 0 or cur_c > 0):
             diff_c = cur_c - self.jiten_children_count
             if diff_c > 0:
                 word = "subdeck" if diff_c == 1 else "subdecks"
@@ -136,11 +193,13 @@ class ImportedDeckLink:
                 parts.append(f"{self.jiten_children_count} -> {cur_c} subdecks")
         if self.jiten_unique_word_count > 0 and cur_u != self.jiten_unique_word_count:
             diff_u = cur_u - self.jiten_unique_word_count
+            word_unit_s = "word" if self.is_study_deck else "unique word"
+            word_unit_p = "words" if self.is_study_deck else "unique words"
             if diff_u > 0:
-                u_word = "unique word" if diff_u == 1 else "unique words"
+                u_word = word_unit_s if diff_u == 1 else word_unit_p
                 parts.append(f"+{diff_u:,} {u_word}")
             else:
-                u_word = "unique word" if cur_u == 1 else "unique words"
+                u_word = word_unit_s if cur_u == 1 else word_unit_p
                 parts.append(f"{self.jiten_unique_word_count:,} -> {cur_u:,} {u_word}")
         return ", ".join(parts) if parts else "Updated on Jiten"
 
@@ -176,6 +235,17 @@ class ImportedDeckLink:
             out["study_deck_id"] = int(self.study_deck_id or 0)
             if self.study_deck_title:
                 out["study_deck_title"] = self.study_deck_title
+        if self.target_notetype_id and self.target_notetype_id > 0:
+            out["target_notetype_id"] = int(self.target_notetype_id)
+        cleaned_map = _clean_field_map(self.field_map)
+        if cleaned_map:
+            out["field_map"] = cleaned_map
+        if self.imported_note_word_ids:
+            out["imported_note_word_ids"] = {
+                str(int(nid)): [int(pair[0]), int(pair[1])]
+                for nid, pair in self.imported_note_word_ids.items()
+                if int(nid) > 0 and int(pair[0]) > 0 and 0 <= int(pair[1]) <= 255
+            }
         return out
 
     @classmethod
@@ -205,6 +275,13 @@ class ImportedDeckLink:
             parent_id = None
         raw_payload = data.get("download_payload")
         payload = dict(raw_payload) if isinstance(raw_payload, dict) and raw_payload else None
+        raw_target_mid = data.get("target_notetype_id")
+        try:
+            target_mid = int(raw_target_mid) if raw_target_mid is not None else None
+        except (TypeError, ValueError):
+            target_mid = None
+        if target_mid is not None and target_mid <= 0:
+            target_mid = None
         return cls(
             anki_deck_id=anki_id,
             jiten_deck_id=0 if study_id is not None else jiten_id,
@@ -212,16 +289,19 @@ class ImportedDeckLink:
             parent_jiten_deck_id=None if study_id is not None else parent_id,
             imported_at=str(data.get("imported_at") or ""),
             download_payload=payload,
-            jiten_unique_word_count=0 if study_id is not None else _nonneg_int(data.get("jiten_unique_word_count")),
+            jiten_unique_word_count=_nonneg_int(data.get("jiten_unique_word_count")),
             jiten_children_count=0 if study_id is not None else _nonneg_int(data.get("jiten_children_count")),
-            dismissed_unique_word_count=None if study_id is not None else _opt_nonneg_int(data.get("dismissed_unique_word_count")),
+            dismissed_unique_word_count=_opt_nonneg_int(data.get("dismissed_unique_word_count")),
             dismissed_children_count=None if study_id is not None else _opt_nonneg_int(data.get("dismissed_children_count")),
-            ignore_updates=False if study_id is not None else bool(data.get("ignore_updates", False)),
+            ignore_updates=bool(data.get("ignore_updates", False)),
             imported_note_ids=_clean_int_list(data.get("imported_note_ids")),
             imported_word_keys=_clean_str_list(data.get("imported_word_keys")),
             imported_note_hashes=_clean_hash_map(data.get("imported_note_hashes")),
             study_deck_id=study_id,
             study_deck_title=str(data.get("study_deck_title") or ""),
+            target_notetype_id=target_mid,
+            field_map=_clean_field_map(data.get("field_map")),
+            imported_note_word_ids=_clean_word_id_map(data.get("imported_note_word_ids")),
         )
 
 
@@ -266,6 +346,17 @@ class ImportedDeckStore:
             }
             if kept_remote:
                 doc["remote_counts"] = kept_remote
+        if isinstance(existing.get("last_study_update_check"), (int, float)):
+            doc["last_study_update_check"] = float(existing["last_study_update_check"])
+        if isinstance(existing.get("remote_study_counts"), dict):
+            valid_study = {
+                str(link.study_deck_id) for link in links if link.is_study_deck and (link.study_deck_id or 0) > 0
+            }
+            kept_study = {
+                k: v for k, v in existing["remote_study_counts"].items() if k in valid_study
+            }
+            if kept_study:
+                doc["remote_study_counts"] = kept_study
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         write_atomic(self._path(profile_name), payload)
 
@@ -307,8 +398,60 @@ class ImportedDeckStore:
                 if int(did) > 0
             },
         }
+        if isinstance(existing.get("last_study_update_check"), (int, float)):
+            doc["last_study_update_check"] = float(existing["last_study_update_check"])
+        if isinstance(existing.get("remote_study_counts"), dict):
+            doc["remote_study_counts"] = existing["remote_study_counts"]
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         write_atomic(self._path(profile_name), payload)
+
+    def load_study_update_cache(self, profile_name: str) -> tuple[float, dict[int, int]]:
+        parsed = self._read_raw(profile_name)
+        raw_ts = parsed.get("last_study_update_check")
+        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
+        counts: dict[int, int] = {}
+        raw_counts = parsed.get("remote_study_counts")
+        if isinstance(raw_counts, dict):
+            for k, v in raw_counts.items():
+                try:
+                    sid = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if sid > 0:
+                    counts[sid] = _nonneg_int(v)
+        return ts, counts
+
+    def save_study_update_cache(
+        self,
+        profile_name: str,
+        checked_at: float,
+        remote_counts: dict[int, int],
+    ) -> None:
+        existing = self._read_raw(profile_name)
+        decks = existing.get("decks") if isinstance(existing.get("decks"), list) else []
+        doc: dict[str, Any] = {
+            "version": 1,
+            "decks": decks,
+            "last_study_update_check": float(checked_at),
+            "remote_study_counts": {
+                str(int(sid)): max(0, int(total))
+                for sid, total in remote_counts.items()
+                if int(sid) > 0
+            },
+        }
+        if isinstance(existing.get("last_update_check"), (int, float)):
+            doc["last_update_check"] = float(existing["last_update_check"])
+        if isinstance(existing.get("remote_counts"), dict):
+            doc["remote_counts"] = existing["remote_counts"]
+        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        write_atomic(self._path(profile_name), payload)
+
+    def note_word_ids_map(self, profile_name: str) -> dict[int, tuple[int, int]]:
+        out: dict[int, tuple[int, int]] = {}
+        for link in self.load(profile_name):
+            if link.imported_note_word_ids:
+                out.update(link.imported_note_word_ids)
+        return out
 
     @staticmethod
     def _matches_link(existing_item: ImportedDeckLink, target: ImportedDeckLink) -> bool:

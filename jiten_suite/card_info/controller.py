@@ -149,6 +149,7 @@ class CardInfoController:
         run_background: Callable[[Callable[[], Any], Callable[[Any], None], Callable[[Exception], None]], None],
         schedule: Callable[[int, Callable[[], None]], None] | None = None,
         confirm_delete: Callable[[str], bool] | None = None,
+        get_note_word_ids: Callable[[], dict[int, tuple[int, int]]] | None = None,
     ):
         self.mw = mw
         self.store = store
@@ -161,6 +162,8 @@ class CardInfoController:
         self.run_background = run_background
         self.schedule = schedule
         self._confirm_delete = confirm_delete
+        self._get_note_word_ids = get_note_word_ids
+        self._note_word_ids_cache: dict[int, tuple[int, int]] | None = None
 
         self._states: OrderedDict[str, _CardState] = OrderedDict()
         self._preview_webs: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -201,6 +204,20 @@ class CardInfoController:
         self._loaded_freq_lists = None
         self._loaded_freq_lists_key = ""
         self._loaded_freq_lists_no_plus_key = ""
+        self._note_word_ids_cache = None
+
+    def invalidate_note_word_ids(self) -> None:
+        self._note_word_ids_cache = None
+
+    def _lookup_stored_word_id(self, note_id: int) -> tuple[int, int] | None:
+        if note_id <= 0 or self._get_note_word_ids is None:
+            return None
+        if self._note_word_ids_cache is None:
+            try:
+                self._note_word_ids_cache = dict(self._get_note_word_ids() or {})
+            except Exception:
+                self._note_word_ids_cache = {}
+        return self._note_word_ids_cache.get(note_id)
 
     def _render_settings(self) -> Settings:
         return self._preview_settings if self._preview_settings is not None else self.get_settings()
@@ -578,6 +595,9 @@ class CardInfoController:
         in_synced, mapping = find_sync_mapping(col, deck_id, mid, settings)
 
         embedded = extract_jiten_word_id(fields)
+        if embedded is None:
+            nid = int(getattr(note, "id", 0) or 0)
+            embedded = self._lookup_stored_word_id(nid)
         model = col.models.get(mid) if col is not None else None
         field_names = col.models.field_names(model) if model and col is not None else []
         word, reading, parse_words = extract_word_and_reading(field_names, fields, mapping=mapping)

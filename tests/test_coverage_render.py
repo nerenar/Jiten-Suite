@@ -251,18 +251,31 @@ class CoverageRenderTests(unittest.TestCase):
         self.assertEqual(place_in_stats(styled_studied + heatmap, widget, "above"), styled_studied + widget + heatmap)
         self.assertEqual(place_in_stats(styled_studied, widget, "above"), styled_studied + widget)
 
-        # Must not splice inside another add-on's <script> tag or inside a wrapper <div>.
+        # Must not splice inside another add-on's <script> tag or inside a wrapper <div>,
+        # and must place before top-level add-on wrapper <div>s even without an id attribute.
         script_addon = studied + '<script>var s = "<div id=\\"x\\"></div>";</script><div id="hm">HM</div>'
         placed = place_in_stats(script_addon, widget, "above")
         self.assertIn('<script>var s = "<div id=\\"x\\"></div>";</script>' + widget + '<div id="hm">HM</div>', placed)
 
         nested_addon = studied + '<div class="wrap"><div id="inner">IN</div></div>'
-        self.assertEqual(place_in_stats(nested_addon, widget, "above"), nested_addon + widget)
+        self.assertEqual(place_in_stats(nested_addon, widget, "above"), studied + widget + '<div class="wrap"><div id="inner">IN</div></div>')
 
-        # Must ignore HTML comments and data-id attributes
-        comment_and_data_id = studied + '<!-- <div id="fake"></div> --><div data-id="1">D</div><div id="real">R</div>'
-        placed_real = place_in_stats(comment_and_data_id, widget, "above")
-        self.assertIn('<div data-id="1">D</div>' + widget + '<div id="real">R</div>', placed_real)
+        # Anki 26.11 wraps the Studied today line in <div id="studiedToday">; keep that first.
+        anki26_studied = '<div id="studiedToday"><span>Studied 42 cards today</span></div>'
+        class_heatmap = '<div class="review-heatmap"><div id="hm">HM</div></div>'
+        self.assertEqual(
+            place_in_stats(anki26_studied + class_heatmap, widget, "above"),
+            anki26_studied + widget + class_heatmap,
+        )
+        self.assertEqual(
+            place_in_stats(anki26_studied + class_heatmap, widget, "below"),
+            anki26_studied + class_heatmap + widget,
+        )
+
+        # Must ignore HTML comments before other add-on blocks
+        comment_and_div = studied + '<!-- <div id="fake"></div> --><div data-id="1">D</div><div id="real">R</div>'
+        placed_real = place_in_stats(comment_and_div, widget, "above")
+        self.assertEqual(placed_real, studied + '<!-- <div id="fake"></div> -->' + widget + '<div data-id="1">D</div><div id="real">R</div>')
 
     def test_row_keyboard_handler_ignores_nested_buttons_and_forces_ltr(self) -> None:
         settings = Settings(api_key="k")

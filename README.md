@@ -16,6 +16,9 @@ Deck importing, Card Info on Jiten decks, and frequency sorting work without an 
 
 ## Features
 
+### Sync
+Keeps Jiten up to date with your Anki reviews, and automatically backs up your Jiten vocabulary.
+
 ### Coverage
 See your known word total and your coverage of decks in Anki and on your Jiten lists.
 
@@ -36,9 +39,6 @@ Adds a Jiten Info bar on the back of Japanese cards. Click to load word status, 
 ### Deck Tools
 - Suspend known cards: preview and suspend unreviewed new cards already known on Jiten, with undo and revert.
 - Reorder new cards by frequency: sort new cards by global, media type, or custom frequency list.
-
-### Sync
-Keeps Jiten up to date with your Anki reviews, and automatically backs up your Jiten vocabulary.
 
 ## Backups
 

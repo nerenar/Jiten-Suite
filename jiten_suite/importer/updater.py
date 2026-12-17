@@ -25,8 +25,9 @@ from ..client import (
     DOWNLOAD_TYPE_TOP_GLOBAL_FREQ,
 )
 from ..imported_decks import ImportedDeckLink
-from ..settings import NoteTypeMapping, Settings
-from .importer import ImportValidationError, remove_temp_file, validate_apkg_bytes
+from ..settings import NoteTypeMapping, Settings, normalize_parent_deck
+from .field_map_ui import clean_field_map_for_notetype, field_map_has_word, sync_fields_from_field_map
+from .importer import ImportResult, ImportValidationError, _clean_deck_segment, remove_temp_file, validate_apkg_bytes
 
 # Fields Jiten .apkg exports always leave empty. If any of these has content on a New card,
 # treat the note as user-enriched (e.g. Yomitan audio/image) and never auto-remove it.
@@ -99,6 +100,22 @@ def make_id_key(word_id: int, reading_index: int) -> str:
     return f"id:{int(word_id)}:{int(reading_index)}"
 
 
+def parse_id_key(id_key: str | None) -> tuple[int, int] | None:
+    if not id_key or not id_key.startswith("id:"):
+        return None
+    parts = id_key.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        wid = int(parts[1])
+        ridx = int(parts[2])
+    except (TypeError, ValueError):
+        return None
+    if wid > 0 and 0 <= ridx <= 255:
+        return wid, ridx
+    return None
+
+
 def make_text_key(word: str, reading: str) -> str:
     norm_reading = kata_to_hira(reading) if reading else ""
     if not norm_reading and _is_kana_only(word):
@@ -169,6 +186,8 @@ class DeckUpdatePlan:
     skipped_deleted: int = 0
     protected_removed: int = 0
     target_notetype_id: int | None = None
+    field_map: dict[str, str] | None = None
+    missing_custom_notetype: bool = False
     incoming_total: int = 0
     deck_total_notes: int = 0
 
@@ -182,6 +201,7 @@ class DeckUpdateResult:
     added_note_ids: list[int] = field(default_factory=list)
     added_word_keys: list[str] = field(default_factory=list)
     added_note_hashes: dict[int, str] = field(default_factory=dict)
+    added_note_word_ids: dict[int, tuple[int, int]] = field(default_factory=dict)
     removed_note_ids: list[int] = field(default_factory=list)
     removed_word_keys: list[str] = field(default_factory=list)
     skipped_remove_count: int = 0
@@ -189,10 +209,10 @@ class DeckUpdateResult:
     def summary(self, deck_name: str = "") -> str:
         parts: list[str] = []
         if self.added_note_ids:
-            noun = "card" if len(self.added_note_ids) == 1 else "cards"
+            noun = "note" if len(self.added_note_ids) == 1 else "notes"
             parts.append(f"{len(self.added_note_ids):,} {noun} added")
         if self.removed_note_ids:
-            noun = "untouched new card" if len(self.removed_note_ids) == 1 else "untouched new cards"
+            noun = "untouched new note" if len(self.removed_note_ids) == 1 else "untouched new notes"
             parts.append(f"{len(self.removed_note_ids):,} {noun} removed")
         counts = ", ".join(parts) if parts else "No changes made"
         if deck_name:
@@ -475,6 +495,20 @@ def plan_deck_update(
     all_existing_text_keys: set[str] = set()
     existing_meta: dict[int, tuple[str | None, str | None, str, str, bool, str]] = {}
 
+    custom_sync_mapping: NoteTypeMapping | None = None
+    if link.has_custom_notetype and link.target_notetype_id:
+        wf, rf, pw = sync_fields_from_field_map(link.field_map)
+        if wf:
+            custom_sync_mapping = NoteTypeMapping(
+                mid=int(link.target_notetype_id),
+                name="",
+                word_field=wf,
+                reading_field=rf,
+                template_ord=0,
+                template_name="",
+                parse_words=pw,
+            )
+
     for nid, (mid, did_i, raw_flds, raw_tags) in notes_by_id.items():
         deck_mid_counts[mid] += 1
         if mid not in field_names_cache:
@@ -491,7 +525,13 @@ def plan_deck_update(
                 settings,
                 deck_children_cache=deck_children_cache,
             )
+        if mapping is None and custom_sync_mapping is not None and mid == custom_sync_mapping.mid:
+            mapping = custom_sync_mapping
         id_key, text_key, word, reading = extract_note_keys(fnames, values, mapping=mapping)
+        if id_key is None:
+            stored_pair = link.imported_note_word_ids.get(nid)
+            if stored_pair is not None:
+                id_key = make_id_key(stored_pair[0], stored_pair[1])
         if id_key:
             existing_id_keys.add(id_key)
         elif text_key:
@@ -580,7 +620,24 @@ def plan_deck_update(
                 )
             )
 
-    target_mid = _pick_target_notetype_id(col, deck_mid_counts, incoming_notes)
+    plan_field_map: dict[str, str] | None = None
+    missing_custom_notetype = False
+    if link.has_custom_notetype and link.target_notetype_id:
+        custom_model = col.models.get(int(link.target_notetype_id))
+        if isinstance(custom_model, dict):
+            custom_fields = list(col.models.field_names(custom_model))
+            cleaned_map = clean_field_map_for_notetype(link.field_map, custom_fields)
+            if len(cleaned_map) == len(link.field_map) and field_map_has_word(cleaned_map):
+                target_mid: int | None = int(link.target_notetype_id)
+                plan_field_map = cleaned_map
+            else:
+                target_mid = None
+                missing_custom_notetype = True
+        else:
+            target_mid = None
+            missing_custom_notetype = True
+    else:
+        target_mid = _pick_target_notetype_id(col, deck_mid_counts, incoming_notes)
     return DeckUpdatePlan(
         anki_deck_id=int(link.anki_deck_id),
         anki_deck_name=deck_name,
@@ -598,22 +655,40 @@ def plan_deck_update(
         skipped_deleted=skipped_deleted,
         protected_removed=protected_removed,
         target_notetype_id=target_mid,
+        field_map=plan_field_map,
+        missing_custom_notetype=missing_custom_notetype,
         incoming_total=len(incoming_notes),
         deck_total_notes=len(notes_by_id),
     )
 
 
-def _populate_anki_note(note: Any, incoming: IncomingNote) -> None:
-    """Copies incoming field values onto an Anki Note by exact then case-insensitive field name."""
+def _populate_anki_note(
+    note: Any,
+    incoming: IncomingNote,
+    *,
+    field_map: dict[str, str] | None = None,
+) -> None:
     target_names = list(note.keys())
     lower_incoming = {k.strip().lower(): v for k, v in incoming.fields.items()}
-    for fname in target_names:
-        if fname in incoming.fields:
-            note[fname] = incoming.fields[fname]
-        else:
-            key = fname.strip().lower()
-            if key in lower_incoming:
-                note[fname] = lower_incoming[key]
+    if field_map:
+        for fname in target_names:
+            jiten_field = field_map.get(fname)
+            if not jiten_field:
+                continue
+            if jiten_field in incoming.fields:
+                note[fname] = incoming.fields[jiten_field]
+            else:
+                key = jiten_field.strip().lower()
+                if key in lower_incoming:
+                    note[fname] = lower_incoming[key]
+    else:
+        for fname in target_names:
+            if fname in incoming.fields:
+                note[fname] = incoming.fields[fname]
+            else:
+                key = fname.strip().lower()
+                if key in lower_incoming:
+                    note[fname] = lower_incoming[key]
     for tag in incoming.tags:
         note.add_tag(tag)
 
@@ -628,6 +703,11 @@ def apply_deck_update(
     if not plan.to_add and (not remove_unstudied or not plan.to_remove):
         return DeckUpdateResult()
 
+    if plan.to_add and plan.missing_custom_notetype:
+        raise RuntimeError(
+            "Your selected custom note type or mapped fields are no longer available in Anki. "
+            "Open Update from Jiten to choose another note type or remap fields."
+        )
     model = col.models.get(plan.target_notetype_id) if plan.target_notetype_id else None
     if plan.to_add and model is None:
         raise RuntimeError(
@@ -671,6 +751,7 @@ def apply_deck_update(
     added_note_ids: list[int] = []
     added_word_keys: list[str] = []
     added_note_hashes: dict[int, str] = {}
+    added_note_word_ids: dict[int, tuple[int, int]] = {}
     removed_note_ids: list[int] = []
     removed_word_keys: list[str] = []
 
@@ -679,9 +760,18 @@ def apply_deck_update(
             built_notes: list[tuple[Any, IncomingNote]] = []
             for inc in plan.to_add:
                 note = col.new_note(model)
-                _populate_anki_note(note, inc)
+                _populate_anki_note(note, inc, field_map=plan.field_map)
                 target_keys = list(note.keys())
-                if target_keys and inc.word and not str(note[target_keys[0]] or "").strip():
+                if plan.field_map:
+                    mapped_present = any(
+                        str(note[k] or "").strip() for k in target_keys if k in plan.field_map
+                    )
+                    if inc.word and not mapped_present:
+                        raise RuntimeError(
+                            "None of the mapped fields matched Jiten's exported cards. "
+                            "Check your field mapping in Update from Jiten."
+                        )
+                elif target_keys and inc.word and not str(note[target_keys[0]] or "").strip():
                     raise RuntimeError(
                         "The deck's note type doesn't match Jiten's fields. "
                         "Import the deck once via Jiten Import first."
@@ -709,6 +799,9 @@ def apply_deck_update(
                 nid = int(getattr(note, "id", 0) or 0)
                 if nid > 0:
                     added_note_ids.append(nid)
+                    pair = parse_id_key(inc.id_key)
+                    if pair is not None:
+                        added_note_word_ids[nid] = pair
                 if inc.id_key:
                     added_word_keys.append(inc.id_key)
                 if inc.text_key:
@@ -746,9 +839,72 @@ def apply_deck_update(
         added_note_ids=added_note_ids,
         added_word_keys=added_word_keys,
         added_note_hashes=added_note_hashes,
+        added_note_word_ids=added_note_word_ids,
         removed_note_ids=removed_note_ids,
         removed_word_keys=removed_word_keys,
         skipped_remove_count=skipped_remove,
+    )
+
+
+def import_custom_notes_into_collection(
+    col: Any,
+    raw_apkg: bytes,
+    *,
+    target_deck_name: str,
+    target_notetype_id: int,
+    field_map: dict[str, str],
+    parent_deck: str = "",
+    settings: Settings | None = None,
+) -> ImportResult:
+    """Imports Jiten .apkg notes directly into a user's custom Anki note type without creating Lapis."""
+    incoming = read_apkg_notes(raw_apkg)
+    if not incoming:
+        raise ImportValidationError("This deck has no words to import.")
+    model = col.models.get(int(target_notetype_id))
+    if not isinstance(model, dict):
+        raise RuntimeError("The selected custom note type no longer exists in Anki.")
+    model_fields = list(col.models.field_names(model))
+    cleaned_map = clean_field_map_for_notetype(field_map, model_fields)
+    if not field_map_has_word(cleaned_map):
+        raise RuntimeError("Map at least one field to Word before importing into this custom note type.")
+
+    leaf = _clean_deck_segment(target_deck_name) or "Jiten Deck"
+    parent = normalize_parent_deck(parent_deck)
+    if parent and leaf.lower() != parent.lower() and not leaf.lower().startswith(parent.lower() + "::"):
+        full_name = f"{parent}::{leaf}"
+    else:
+        full_name = leaf
+
+    existing_id = col.decks.id_for_name(full_name) if hasattr(col.decks, "id_for_name") else None
+    deck_is_new = existing_id is None
+    deck_id = int(col.decks.id(full_name))
+    live_deck = col.decks.get(deck_id, default=False)
+    live_name = str(live_deck.get("name") or full_name) if isinstance(live_deck, dict) else full_name
+
+    temp_link = ImportedDeckLink(
+        anki_deck_id=deck_id,
+        jiten_deck_id=0,
+        anki_deck_name=live_name,
+        target_notetype_id=int(target_notetype_id),
+        field_map=cleaned_map,
+    )
+    plan = plan_deck_update(col, temp_link, incoming, settings=settings)
+    update_result = apply_deck_update(col, plan, remove_unstudied=False)
+    return ImportResult(
+        added=len(update_result.added_note_ids),
+        updated=0,
+        skipped=plan.already_present,
+        found_notes=len(incoming),
+        deck_ids=[deck_id],
+        deck_names=[live_name],
+        primary_deck_id=deck_id,
+        primary_deck_name=live_name,
+        primary_deck_is_new=deck_is_new,
+        note_type_ids=[int(target_notetype_id)],
+        added_note_ids=list(update_result.added_note_ids),
+        added_word_keys=list(update_result.added_word_keys),
+        added_note_hashes=dict(update_result.added_note_hashes),
+        added_note_word_ids=dict(update_result.added_note_word_ids),
     )
 
 
@@ -787,6 +943,13 @@ def merge_link_after_update(
         if nid > 0 and h:
             kept_hashes[nid] = h
 
+    kept_word_ids = {
+        nid: pair for nid, pair in link.imported_note_word_ids.items() if nid not in removed_nids
+    }
+    for nid, pair in result.added_note_word_ids.items():
+        if nid > 0:
+            kept_word_ids[nid] = pair
+
     return ImportedDeckLink(
         anki_deck_id=link.anki_deck_id,
         jiten_deck_id=link.jiten_deck_id,
@@ -812,4 +975,7 @@ def merge_link_after_update(
         imported_note_hashes=kept_hashes,
         study_deck_id=link.study_deck_id,
         study_deck_title=link.study_deck_title,
+        target_notetype_id=link.target_notetype_id,
+        field_map=dict(link.field_map),
+        imported_note_word_ids=kept_word_ids,
     )

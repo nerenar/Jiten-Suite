@@ -11,8 +11,9 @@ from typing import Any, Callable
 
 from aqt.operations import QueryOp
 
-from ..anki_helpers import list_selectable_decks
+from ..anki_helpers import list_selectable_decks, safe_deck_and_child_ids
 from ..client import (
+    AUTH_ONLY_SOURCES,
     DeckDetailPage,
     DeckPage,
     DownloadOptions,
@@ -27,17 +28,20 @@ from ..coverage.cache import utc_now_iso
 from ..imported_decks import ImportedDeckLink, ImportedDeckStore
 from ..settings import Settings
 from .cache import RateLimiter, SessionCache
+from .field_map_ui import clean_field_map_for_notetype, list_anki_notetypes
 from .importer import (
     ImportResult,
     import_apkg_into_collection,
     register_deck_with_sync,
     remove_temp_file,
+    validate_apkg_bytes,
     write_temp_apkg,
 )
 from .updater import (
     DeckUpdatePlan,
     DeckUpdateResult,
     apply_deck_update,
+    import_custom_notes_into_collection,
     merge_link_after_update,
     plan_deck_update,
     read_apkg_notes,
@@ -45,7 +49,9 @@ from .updater import (
 
 
 UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
+STUDY_UPDATE_CHECK_INTERVAL_SECONDS = 120
 UPDATE_CHECK_STARTUP_DELAY_MS = 8000
+STUDY_UPDATE_STARTUP_DELAY_MS = 1000
 MAX_BG_UPDATE_CHECKS = 20
 
 
@@ -68,6 +74,7 @@ class ImporterController:
         save_settings: Callable[[Settings], None],
         get_profile_gen: Callable[[], int],
         anki_closing: Callable[[], bool],
+        anki_syncing: Callable[[], bool] = lambda: False,
         open_settings: Callable[[], None],
         run_background: Callable[[Callable[[], Any], Callable[[Any], None], Callable[[Exception], None]], None],
         schedule: Callable[[int, Callable[[], None]], None] | None = None,
@@ -86,6 +93,7 @@ class ImporterController:
         self.save_settings = save_settings
         self.get_profile_gen = get_profile_gen
         self.anki_closing = anki_closing
+        self.anki_syncing = anki_syncing
         self.open_settings = open_settings
         self.run_background = run_background
         self.schedule = schedule
@@ -107,9 +115,12 @@ class ImporterController:
         self._rate_limiter = RateLimiter()
         self._import_inflight: bool = False
         self._update_check_inflight: bool = False
+        self._study_update_check_inflight: bool = False
+        self._study_startup_pending: bool = False
         self._polled_decks: dict[int, MediaDeck] = {}
-        self._pending_auto_update: dict[int, MediaDeck] = {}
-        self._auto_update_attempted: set[tuple[int, int, int]] = set()
+        self._polled_study_decks: dict[int, MediaDeck] = {}
+        self._pending_auto_update: dict[tuple[str, int], MediaDeck] = {}
+        self._auto_update_attempted: set[tuple[str, int, int, int]] = set()
         self._saving_from_dialog: bool = False
         self._pending_settings_refresh: bool = False
 
@@ -138,7 +149,10 @@ class ImporterController:
             self._username_by_key.clear()
         self._import_inflight = False
         self._update_check_inflight = False
+        self._study_update_check_inflight = False
+        self._study_startup_pending = False
         self._polled_decks.clear()
+        self._polled_study_decks.clear()
         self._pending_auto_update.clear()
         self._auto_update_attempted.clear()
         self._pending_settings_refresh = False
@@ -156,6 +170,8 @@ class ImporterController:
         if previous.account_key_id != settings.account_key_id:
             self._session_cache.clear()
             self._rate_limiter.clear()
+            self._polled_study_decks.clear()
+            self._auto_update_attempted.clear()
             with self._username_lock:
                 self._username_by_key.clear()
         if not settings.importer.enabled:
@@ -195,6 +211,10 @@ class ImporterController:
                         cached[deck.deck_id] = deck
                 if cached:
                     self.maybe_auto_update_decks(cached)
+        if settings.importer.auto_update_linked_decks and not previous.importer.auto_update_linked_decks:
+            self.maybe_check_study_updates_in_background(force=True)
+        elif not previous.importer.enable_deck_updates and settings.importer.enable_deck_updates:
+            self.maybe_check_study_updates_in_background(force=True)
         if self._saving_from_dialog:
             return
         relevant_changed = (
@@ -264,13 +284,18 @@ class ImporterController:
 
         self.run_background(fetch, success, fail)
 
+    def _invalidate_personal_list_cache(self) -> None:
+        prefixes = tuple(f"list:{src}:" for src in AUTH_ONLY_SOURCES) + ("study_count:",)
+        self._session_cache.remove_where(lambda key: key.startswith(prefixes))
+
     def _fetch_decks(
         self,
         query: dict[str, Any],
         done: Callable[[DeckPage | None, Exception | None], None],
     ) -> None:
         settings = self.get_settings()
-        cache_key = f"list:{settings.account_key_id}:{json.dumps(query, sort_keys=True)}"
+        source = str(query.get("source") or "catalog")
+        cache_key = f"list:{source}:{settings.account_key_id}:{json.dumps(query, sort_keys=True)}"
         hit, cached = self._session_cache.get(cache_key)
         if hit:
             done(cached, None)
@@ -279,7 +304,6 @@ class ImporterController:
         client = self._client(settings)
 
         def fetch() -> DeckPage:
-            source = str(query.get("source") or "catalog")
             if source == "study_decks":
                 return client.study_decks(title_filter=str(query.get("title_filter") or ""))
             return client.media_decks(
@@ -470,6 +494,26 @@ class ImporterController:
 
         self.run_background(fetch, ok, fail)
 
+    def _list_anki_notetypes(self) -> list[tuple[int, str, list[str]]]:
+        return list_anki_notetypes(getattr(self.mw, "col", None))
+
+    def _save_custom_notetype_map(self, notetype_id: int, field_map: dict[str, str]) -> None:
+        if self.anki_closing() or notetype_id <= 0 or not field_map:
+            return
+        cur = self.get_settings()
+        key = str(int(notetype_id))
+        cleaned = {str(k).strip(): str(v).strip() for k, v in field_map.items() if str(k).strip() and str(v).strip()}
+        if not cleaned:
+            return
+        if cur.importer.custom_note_type_maps.get(key) == cleaned:
+            return
+        cur.importer.custom_note_type_maps[key] = cleaned
+        self._saving_from_dialog = True
+        try:
+            self.save_settings(cur)
+        finally:
+            self._saving_from_dialog = False
+
     def _download_and_import(
         self,
         deck_id: int,
@@ -487,6 +531,8 @@ class ImporterController:
         link_media_deck: bool = True,
         unique_word_count: int = 0,
         children_deck_count: int = 0,
+        target_notetype_id: int | None = None,
+        custom_field_map: dict[str, str] | None = None,
     ) -> None:
         if self._import_inflight:
             on_done(None, JitenError("config", "Another deck import is already running."))
@@ -496,12 +542,17 @@ class ImporterController:
             on_done(None, limited)
             return
 
+        use_custom_notetype = bool(target_notetype_id and target_notetype_id > 0 and custom_field_map)
+        saved_custom_map = dict(custom_field_map) if use_custom_notetype and custom_field_map else {}
+        if use_custom_notetype and target_notetype_id:
+            self._save_custom_notetype_map(int(target_notetype_id), saved_custom_map)
+
         gen = self.get_profile_gen()
         settings = self.get_settings()
         client = self._client(settings)
         self._import_inflight = True
 
-        def download_step() -> str:
+        def download_step() -> str | bytes:
             if media_list_status is not None:
                 username = self._resolve_username(client, settings)
                 raw = client.download_media_list(username, media_list_status, payload)
@@ -509,9 +560,13 @@ class ImporterController:
                 raw = client.download_study_deck(study_deck_id, payload)
             else:
                 raw = client.download_deck(deck_id, payload)
+            if use_custom_notetype:
+                validate_apkg_bytes(raw)
+                return raw
             return write_temp_apkg(raw)
 
-        def download_ok(temp_path: str) -> None:
+        def download_ok(downloaded: str | bytes) -> None:
+            temp_path = downloaded if isinstance(downloaded, str) else None
             if gen != self.get_profile_gen() or self.anki_closing():
                 remove_temp_file(temp_path)
                 return
@@ -535,6 +590,18 @@ class ImporterController:
                             jiten_deck_id=int(deck_id) if link_media_deck else 0,
                             study_deck_id=int(study_deck_id or 0) if (not link_media_deck and study_deck_id) else 0,
                         )
+                    if use_custom_notetype and isinstance(downloaded, bytes) and target_notetype_id:
+                        custom_name = eff_target or name_prefix
+                        return import_custom_notes_into_collection(
+                            col,
+                            downloaded,
+                            target_deck_name=custom_name,
+                            target_notetype_id=int(target_notetype_id),
+                            field_map=saved_custom_map,
+                            parent_deck=parent_deck,
+                            settings=settings,
+                        )
+                    assert temp_path is not None
                     return import_apkg_into_collection(
                         col,
                         temp_path,
@@ -560,6 +627,7 @@ class ImporterController:
                             new_deck=result.primary_deck_is_new,
                             get_settings=self.get_settings,
                             save_settings=self.save_settings,
+                            custom_field_map=saved_custom_map if use_custom_notetype else None,
                         )
                     finally:
                         self._saving_from_dialog = False
@@ -604,6 +672,14 @@ class ImporterController:
                             else {}
                         )
                         merged_hashes.update(result.added_note_hashes)
+                        merged_word_ids = (
+                            dict(prior.imported_note_word_ids)
+                            if prior and prior.anki_deck_id == result.primary_deck_id
+                            else {}
+                        )
+                        merged_word_ids.update(result.added_note_word_ids)
+                        link_notetype_id = int(target_notetype_id) if (use_custom_notetype and target_notetype_id) else None
+                        link_field_map = dict(saved_custom_map) if use_custom_notetype else {}
                         if should_record_study:
                             recorded_link = ImportedDeckLink(
                                 anki_deck_id=result.primary_deck_id,
@@ -611,11 +687,16 @@ class ImporterController:
                                 anki_deck_name=result.primary_deck_name,
                                 imported_at=utc_now_iso(),
                                 download_payload=dict(payload),
+                                jiten_unique_word_count=max(0, int(unique_word_count or 0)),
+                                ignore_updates=bool(prior.ignore_updates) if prior else False,
                                 imported_note_ids=merged_nids,
                                 imported_word_keys=merged_keys,
                                 imported_note_hashes=merged_hashes,
                                 study_deck_id=int(study_deck_id or 0),
                                 study_deck_title=target_deck_name or result.primary_deck_name,
+                                target_notetype_id=link_notetype_id,
+                                field_map=link_field_map,
+                                imported_note_word_ids=merged_word_ids,
                             )
                         else:
                             is_media_study_deck = study_deck_id is not None
@@ -634,6 +715,9 @@ class ImporterController:
                                 imported_note_ids=merged_nids,
                                 imported_word_keys=merged_keys,
                                 imported_note_hashes=merged_hashes,
+                                target_notetype_id=link_notetype_id,
+                                field_map=link_field_map,
+                                imported_note_word_ids=merged_word_ids,
                             )
                         try:
                             self.imported_store.record(profile, recorded_link)
@@ -878,6 +962,7 @@ class ImporterController:
             except RuntimeError:
                 self._dialog = None
 
+        self._invalidate_personal_list_cache()
         self._dialog = ImporterDialog(
             parent=self.mw,
             settings=settings,
@@ -897,6 +982,8 @@ class ImporterController:
             on_get_study_link=self._get_link_for_study_deck,
             on_open_update=self._open_update_from_importer,
             on_get_linked_ids=self._get_linked_jiten_ids,
+            on_list_notetypes=self._list_anki_notetypes,
+            on_save_notetype_map=self._save_custom_notetype_map,
             on_notify=self.notify,
             initial_search=initial_search,
             preferred_link_deck_id=preferred_link_deck_id,
@@ -951,8 +1038,20 @@ class ImporterController:
         col = getattr(self.mw, "col", None)
         profile = self.get_profile_name()
         link = self.imported_store.find_by_anki_deck(profile, int(anki_deck_id), col)
-        if link is None or link.is_study_deck or not link.has_saved_options or link.ignore_updates:
+        if link is None or not link.has_saved_options or link.ignore_updates:
             return False
+        if link.is_study_deck:
+            sid = int(link.study_deck_id or 0)
+            polled_study = self._polled_study_decks.get(sid)
+            if polled_study is not None:
+                if polled_study.building:
+                    return False
+                return link.has_update(polled_study.unique_word_count, 0)
+            _ts, remote_study = self.imported_store.load_study_update_cache(profile)
+            total = remote_study.get(sid)
+            if total is None:
+                return False
+            return link.has_update(total, 0)
         polled = self._polled_decks.get(link.jiten_deck_id)
         if polled is not None:
             return link.has_update(polled.unique_word_count, polled.children_deck_count)
@@ -961,6 +1060,103 @@ class ImporterController:
         if pair is None:
             return False
         return link.has_update(pair[0], pair[1])
+
+    def maybe_check_study_updates_in_background(self, *, force: bool = False) -> None:
+        """Lightweight read-only update check for linked Study Decks via 1 GET /api/srs/study-decks."""
+        if (
+            self._study_update_check_inflight
+            or self.anki_closing()
+            or self.anki_syncing()
+            or self.imported_store is None
+            or self.get_profile_name is None
+        ):
+            return
+        settings = self.get_settings()
+        if (
+            not settings.setup_done
+            or not settings.importer.enabled
+            or not settings.importer.enable_deck_updates
+            or not settings.api_key.strip()
+        ):
+            return
+        if self._rate_limiter.check("fixed") is not None:
+            return
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return
+        profile = self.get_profile_name()
+        live_links = self.imported_store.live_links(profile, col)
+        eligible = [
+            link
+            for link in live_links
+            if link.is_study_deck and link.has_saved_options and not link.ignore_updates
+        ]
+        if not eligible:
+            return
+
+        now = time.time()
+        last_checked, existing_remote = self.imported_store.load_study_update_cache(profile)
+        if not force and last_checked > 0 and (now - last_checked) < STUDY_UPDATE_CHECK_INTERVAL_SECONDS:
+            return
+
+        gen = self.get_profile_gen()
+        client = self._client(settings)
+        wanted_ids = {int(link.study_deck_id or 0) for link in eligible if (link.study_deck_id or 0) > 0}
+        self._study_startup_pending = False
+        self._study_update_check_inflight = True
+
+        def fetch() -> dict[int, MediaDeck]:
+            page = client.study_decks()
+            found: dict[int, MediaDeck] = {}
+            for deck in page.decks:
+                sid = int(deck.study_deck_id or 0)
+                if sid in wanted_ids and not deck.building:
+                    found[sid] = deck
+            return found
+
+        def ok(found: dict[int, MediaDeck]) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing():
+                return
+            self._study_update_check_inflight = False
+            self._polled_study_decks.update(found)
+            merged_counts = dict(existing_remote)
+            for sid, deck in found.items():
+                merged_counts[sid] = max(0, int(deck.unique_word_count or 0))
+            if self.imported_store is not None:
+                try:
+                    self.imported_store.save_study_update_cache(profile, time.time(), merged_counts)
+                except OSError:
+                    pass
+                cur_settings = self.get_settings()
+                # For legacy Study Deck links with baseline 0 when auto-update is off, seed baseline
+                # quietly if total word count matches our imported note count.
+                if not cur_settings.importer.auto_update_linked_decks:
+                    cur_col = getattr(self.mw, "col", None)
+                    for link in self.imported_store.live_links(profile, cur_col):
+                        if not link.needs_study_baseline:
+                            continue
+                        deck = found.get(int(link.study_deck_id or 0))
+                        if deck is None or deck.unique_word_count <= 0:
+                            continue
+                        if deck.unique_word_count == len(link.imported_note_ids):
+                            seeded = replace(link, jiten_unique_word_count=int(deck.unique_word_count))
+                            try:
+                                self.imported_store.update_link(profile, seeded)
+                            except OSError:
+                                pass
+            if found:
+                if self.on_link_updated is not None:
+                    self.on_link_updated()
+                self.maybe_auto_update_decks({}, study_decks_by_id=found)
+
+        def fail(error: Exception) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing():
+                return
+            self._study_update_check_inflight = False
+            if self.get_settings().account_key_id == settings.account_key_id:
+                self._rate_limiter.record_error("fixed", error)
+
+        self.run_background(fetch, ok, fail)
 
     def maybe_check_updates_in_background(self, *, force: bool = False) -> None:
         """Lightweight read-only update check (at most once per 6h) when Coverage In Anki is off."""
@@ -1046,7 +1242,9 @@ class ImporterController:
             return
         queued = dict(self._pending_auto_update)
         self._pending_auto_update.clear()
-        self.maybe_auto_update_decks(queued)
+        media_queued = {did: deck for (kind, did), deck in queued.items() if kind == "media"}
+        study_queued = {sid: deck for (kind, sid), deck in queued.items() if kind == "study"}
+        self.maybe_auto_update_decks(media_queued, study_decks_by_id=study_queued)
 
     def _save_update(
         self, profile: str, before: ImportedDeckLink, after: ImportedDeckLink, result: DeckUpdateResult
@@ -1105,18 +1303,29 @@ class ImporterController:
                 continue  # Never recreate a removed link or overwrite a newer one.
             links[idx] = target
             if undo:
-                self._auto_update_attempted.add(
-                    (after.jiten_deck_id, after.jiten_unique_word_count, after.jiten_children_count)
-                )
+                if after.is_study_deck:
+                    self._auto_update_attempted.add(
+                        ("study", int(after.study_deck_id or 0), after.jiten_unique_word_count, 0)
+                    )
+                else:
+                    self._auto_update_attempted.add(
+                        ("media", after.jiten_deck_id, after.jiten_unique_word_count, after.jiten_children_count)
+                    )
         self.imported_store.save(profile, links)
         change.undone = undo
         if self.on_link_updated is not None:
             self.on_link_updated()
 
-    def maybe_auto_update_decks(self, decks_by_id: dict[int, MediaDeck]) -> None:
+    def maybe_auto_update_decks(
+        self,
+        decks_by_id: dict[int, MediaDeck],
+        *,
+        study_decks_by_id: dict[int, MediaDeck] | None = None,
+    ) -> None:
         """Automatically updates eligible linked decks when opt-in auto-update is enabled on deckBrowser."""
+        study_map = study_decks_by_id or {}
         if (
-            not decks_by_id
+            (not decks_by_id and not study_map)
             or self.anki_closing()
             or self.imported_store is None
             or self.get_profile_name is None
@@ -1137,29 +1346,46 @@ class ImporterController:
         live_links = self.imported_store.live_links(profile, col)
         eligible: list[tuple[ImportedDeckLink, MediaDeck]] = []
         for link in live_links:
-            if link.is_study_deck or not link.has_saved_options or link.ignore_updates:
+            if not link.has_saved_options or link.ignore_updates:
                 continue
-            deck = decks_by_id.get(link.jiten_deck_id)
-            if deck is None:
-                continue
-            if not link.has_update(deck.unique_word_count, deck.children_deck_count):
-                continue
-            sig = (link.jiten_deck_id, int(deck.unique_word_count or 0), int(deck.children_deck_count or 0))
+            if link.is_study_deck:
+                sid = int(link.study_deck_id or 0)
+                deck = study_map.get(sid)
+                if deck is None or deck.building:
+                    continue
+                if not link.has_update(deck.unique_word_count, 0) and not (
+                    link.needs_study_baseline and deck.unique_word_count > 0
+                ):
+                    continue
+                sig = ("study", sid, int(deck.unique_word_count or 0), 0)
+            else:
+                deck = decks_by_id.get(link.jiten_deck_id)
+                if deck is None:
+                    continue
+                if not link.has_update(deck.unique_word_count, deck.children_deck_count):
+                    continue
+                sig = ("media", link.jiten_deck_id, int(deck.unique_word_count or 0), int(deck.children_deck_count or 0))
             if sig in self._auto_update_attempted:
                 continue
             eligible.append((link, deck))
         if not eligible:
             return
 
-        # Never modify decks while the user is reviewing, browsing, or inside a dialog.
+        def _pending_key(item_link: ImportedDeckLink, item_deck: MediaDeck) -> tuple[str, int]:
+            if item_link.is_study_deck:
+                return ("study", int(item_link.study_deck_id or 0))
+            return ("media", int(item_deck.deck_id))
+
+        # Never modify decks while the user is reviewing, browsing, syncing, or inside a dialog.
         if (
             getattr(self.mw, "state", None) != "deckBrowser"
+            or self.anki_syncing()
             or self._import_inflight
             or self._dialog is not None
             or self._update_dialog is not None
         ):
             for _link, deck in eligible:
-                self._pending_auto_update[deck.deck_id] = deck
+                self._pending_auto_update[_pending_key(_link, deck)] = deck
             return
 
         if self._rate_limiter.check("download") is not None:
@@ -1187,13 +1413,13 @@ class ImporterController:
             if updated_decks and (total_added > 0 or total_removed > 0) and self.notify is not None:
                 parts: list[str] = []
                 if total_added:
-                    parts.append(f"{total_added:,} {'card' if total_added == 1 else 'cards'} added")
+                    parts.append(f"{total_added:,} {'note' if total_added == 1 else 'notes'} added")
                 if total_removed:
-                    parts.append(f"{total_removed:,} untouched new {'card' if total_removed == 1 else 'cards'} removed")
+                    parts.append(f"{total_removed:,} untouched new {'note' if total_removed == 1 else 'notes'} removed")
                 if len(updated_decks) == 1:
-                    msg = f"Auto-updated {updated_decks[0]}: {', '.join(parts)}."
+                    msg = f"Updated {updated_decks[0]}: {', '.join(parts)}."
                 else:
-                    msg = f"Auto-updated {len(updated_decks)} Jiten decks: {', '.join(parts)}."
+                    msg = f"Updated {len(updated_decks)} Jiten decks: {', '.join(parts)}."
                 self.notify(msg, 6000)
             self._flush_pending_settings_refresh()
 
@@ -1219,20 +1445,26 @@ class ImporterController:
             if not still_enabled(self.get_settings()):
                 finish()
                 return
-            # Abort cleanly if user left the deck screen or opened a dialog mid-batch.
-            if getattr(self.mw, "state", None) != "deckBrowser" or self._update_dialog is not None:
-                for _rem_link, rem_deck in eligible[idx:]:
-                    self._pending_auto_update[rem_deck.deck_id] = rem_deck
+            # Abort cleanly if user left the deck screen, started syncing, or opened a dialog mid-batch.
+            if getattr(self.mw, "state", None) != "deckBrowser" or self._update_dialog is not None or self.anki_syncing():
+                for rem_link, rem_deck in eligible[idx:]:
+                    self._pending_auto_update[_pending_key(rem_link, rem_deck)] = rem_deck
                 finish()
                 return
 
             link, deck = eligible[idx]
-            sig = (link.jiten_deck_id, int(deck.unique_word_count or 0), int(deck.children_deck_count or 0))
+            if link.is_study_deck:
+                sig = ("study", int(link.study_deck_id or 0), int(deck.unique_word_count or 0), 0)
+            else:
+                sig = ("media", link.jiten_deck_id, int(deck.unique_word_count or 0), int(deck.children_deck_count or 0))
             self._auto_update_attempted.add(sig)
             payload = dict(link.download_payload or {})
 
             def fetch_one() -> list[Any]:
-                raw = client.download_deck(link.jiten_deck_id, payload)
+                if link.is_study_deck:
+                    raw = client.download_study_deck(int(link.study_deck_id or 0), payload)
+                else:
+                    raw = client.download_deck(link.jiten_deck_id, payload)
                 return read_apkg_notes(raw)
 
             def fetch_ok(incoming: list[Any]) -> None:
@@ -1241,10 +1473,10 @@ class ImporterController:
                 if self.anki_closing():
                     self._import_inflight = False
                     return
-                if getattr(self.mw, "state", None) != "deckBrowser" or self._update_dialog is not None:
+                if getattr(self.mw, "state", None) != "deckBrowser" or self._update_dialog is not None or self.anki_syncing():
                     self._auto_update_attempted.discard(sig)
-                    for _rem_link, rem_deck in eligible[idx:]:
-                        self._pending_auto_update[rem_deck.deck_id] = rem_deck
+                    for rem_link, rem_deck in eligible[idx:]:
+                        self._pending_auto_update[_pending_key(rem_link, rem_deck)] = rem_deck
                     finish()
                     return
 
@@ -1268,7 +1500,7 @@ class ImporterController:
                         settings=cur_settings,
                         jiten_title=deck.title_for(cur_settings.title_language),
                         jiten_unique_word_count=int(deck.unique_word_count or 0),
-                        jiten_children_count=int(deck.children_deck_count or 0),
+                        jiten_children_count=0 if link.is_study_deck else int(deck.children_deck_count or 0),
                     )
                     res = apply_deck_update(op_col, plan, remove_unstudied=allow_removal)
                     return plan, res
@@ -1291,13 +1523,22 @@ class ImporterController:
                         link,
                         res,
                         unique_word_count=max(0, int(deck.unique_word_count or 0)),
-                        children_deck_count=max(0, int(deck.children_deck_count or 0)),
+                        children_deck_count=0 if link.is_study_deck else max(0, int(deck.children_deck_count or 0)),
                         imported_at=utc_now_iso(),
                     )
                     self._save_update(profile, link, updated_link, res)
+                    # Clear older signatures for this deck (e.g. 1 -> 3 -> 2 -> 3) while keeping
+                    # the current sig so an immediate Ctrl+Z Undo isn't immediately re-applied.
+                    self._auto_update_attempted = {
+                        s for s in self._auto_update_attempted
+                        if not (s[0] == sig[0] and s[1] == sig[1] and s != sig)
+                    }
                     step(idx + 1)
 
-                def apply_fail(_err: Exception) -> None:
+                def apply_fail(err: Exception) -> None:
+                    print(
+                        f"Jiten Suite: auto-update apply failed for {link.anki_deck_name or link.anki_deck_id}: {err}"
+                    )
                     if gen != self.get_profile_gen():
                         return
                     if self.anki_closing():
@@ -1308,6 +1549,9 @@ class ImporterController:
                 QueryOp(parent=self.mw, op=apply_one, success=apply_ok).failure(apply_fail).run_in_background()
 
             def fetch_fail(err: Exception) -> None:
+                print(
+                    f"Jiten Suite: auto-update download failed for {link.anki_deck_name or link.anki_deck_id}: {err}"
+                )
                 if gen != self.get_profile_gen():
                     return
                 if self.anki_closing():
@@ -1315,10 +1559,11 @@ class ImporterController:
                     return
                 if self.get_settings().account_key_id == settings.account_key_id:
                     self._rate_limiter.record_error("download", err)
-                if isinstance(err, JitenError) and err.kind == "rate_limited":
+                if isinstance(err, JitenError) and err.kind in ("rate_limited", "network", "server"):
                     self._auto_update_attempted.discard(sig)
-                    finish()
-                    return
+                    if err.kind == "rate_limited":
+                        finish()
+                        return
                 step(idx + 1)
 
             self.run_background(fetch_one, fetch_ok, fetch_fail)
@@ -1381,10 +1626,25 @@ class ImporterController:
         cached_u = 0
         cached_c = 0
         if link.is_study_deck:
-            jiten_deck = None
-            jiten_title = link.study_deck_title or link.anki_deck_name or f"Jiten Study Deck #{link.study_deck_id}"
-            has_badge = False
-            change_label = ""
+            sid = int(link.study_deck_id or 0)
+            jiten_deck = self._polled_study_decks.get(sid)
+            if jiten_deck is not None:
+                has_cached_counts = True
+                cached_u = max(0, int(jiten_deck.unique_word_count or 0))
+            else:
+                _ts, remote_study = self.imported_store.load_study_update_cache(profile)
+                total = remote_study.get(sid)
+                if total is not None:
+                    has_cached_counts = True
+                    cached_u = max(0, int(total))
+            jiten_title = (
+                (jiten_deck.title_for(settings.title_language) if jiten_deck is not None else "")
+                or link.study_deck_title
+                or link.anki_deck_name
+                or f"Jiten Study Deck #{link.study_deck_id}"
+            )
+            has_badge = link.has_update(cached_u, 0) if has_cached_counts else False
+            change_label = link.update_change_label(cached_u, 0) if has_badge else ""
         else:
             if jiten_deck is None and self.get_cached_coverage_deck is not None:
                 jiten_deck = self.get_cached_coverage_deck(link.jiten_deck_id)
@@ -1427,9 +1687,19 @@ class ImporterController:
 
             def fetch_step() -> tuple[list[Any], MediaDeck | None]:
                 if cur_link.is_study_deck:
-                    raw = client.download_study_deck(int(cur_link.study_deck_id or 0), payload)
+                    sid = int(cur_link.study_deck_id or 0)
+                    study_info: MediaDeck | None = None
+                    try:
+                        page = client.study_decks()
+                        for sd in page.decks:
+                            if int(sd.study_deck_id or 0) == sid:
+                                study_info = sd
+                                break
+                    except Exception:
+                        study_info = self._polled_study_decks.get(sid)
+                    raw = client.download_study_deck(sid, payload)
                     incoming = read_apkg_notes(raw)
-                    return incoming, None
+                    return incoming, study_info
                 deck_info = jiten_deck
                 try:
                     detail = client.deck_detail(cur_link.jiten_deck_id)
@@ -1446,7 +1716,14 @@ class ImporterController:
                 incoming, deck_info = fetched
                 if deck_info is not None:
                     latest_counts["unique"] = max(0, int(deck_info.unique_word_count or 0))
-                    latest_counts["children"] = max(0, int(deck_info.children_deck_count or 0))
+                    latest_counts["children"] = (
+                        0 if cur_link.is_study_deck else max(0, int(deck_info.children_deck_count or 0))
+                    )
+                    if cur_link.is_study_deck:
+                        self._polled_study_decks[int(cur_link.study_deck_id or 0)] = deck_info
+                elif cur_link.is_study_deck and latest_counts["unique"] is None and incoming:
+                    latest_counts["unique"] = len(incoming)
+                    latest_counts["children"] = 0
                 title = (
                     deck_info.title_for(cur_settings.title_language)
                     if deck_info is not None
@@ -1596,6 +1873,47 @@ class ImporterController:
             if self.on_link_updated is not None:
                 self.on_link_updated()
 
+        def on_set_notetype(notetype_id: int | None, field_map: dict[str, str]) -> None:
+            if self.imported_store is None or self.anki_closing():
+                return
+            cur = latest_link_box[0]
+            if notetype_id and notetype_id > 0 and field_map:
+                updated = replace(cur, target_notetype_id=int(notetype_id), field_map=dict(field_map))
+                self._save_custom_notetype_map(int(notetype_id), field_map)
+            else:
+                updated = replace(cur, target_notetype_id=None, field_map={})
+            latest_link_box[0] = updated
+            try:
+                self.imported_store.update_link(profile, updated)
+            except OSError:
+                pass
+            if notetype_id and notetype_id > 0 and field_map and self.mw.col is not None:
+                cur_settings = self.get_settings()
+                already_synced = cur_settings.sync_enabled and any(
+                    int(d.deck_id) == int(updated.anki_deck_id)
+                    or int(updated.anki_deck_id) in safe_deck_and_child_ids(self.mw.col, int(d.deck_id))
+                    for d in cur_settings.decks
+                )
+                if already_synced:
+                    self._saving_from_dialog = True
+                    try:
+                        reg = register_deck_with_sync(
+                            self.mw.col,
+                            updated.anki_deck_id,
+                            updated.anki_deck_name,
+                            [int(notetype_id)],
+                            new_deck=False,
+                            get_settings=self.get_settings,
+                            save_settings=self.save_settings,
+                            custom_field_map=field_map,
+                        )
+                    finally:
+                        self._saving_from_dialog = False
+                    if reg.status == "conflict" and reg.message:
+                        self.notify(reg.message, 8000)
+            if self.on_link_updated is not None:
+                self.on_link_updated()
+
         def on_unlink() -> tuple[bool, str]:
             cur = latest_link_box[0]
             if cur.is_study_deck:
@@ -1624,6 +1942,9 @@ class ImporterController:
             on_set_ignore=on_set_ignore,
             on_set_remove_pref=self._set_remove_removed_pref,
             coverage_enabled=settings.coverage.enabled,
+            notetypes=self._list_anki_notetypes(),
+            saved_notetype_maps=dict(settings.importer.custom_note_type_maps),
+            on_set_notetype=on_set_notetype,
         )
         self._update_dialog = dialog
         dialog.finished.connect(self._update_dialog_closed)
@@ -1642,7 +1963,7 @@ class ImporterController:
             return
         profile = self.get_profile_name()
         live_links = self.imported_store.live_links(profile, col)
-        links_by_jiten = {link.jiten_deck_id: link for link in live_links}
+        links_by_jiten = {link.jiten_deck_id: link for link in live_links if not link.is_study_deck}
         pairs: list[tuple[ImportedDeckLink, MediaDeck]] = []
         for did, deck in targets:
             link = links_by_jiten.get(int(did))
@@ -1826,9 +2147,9 @@ class ImporterController:
                     self.mw.reset()
                     parts: list[str] = []
                     if total_added:
-                        parts.append(f"{total_added:,} {'card' if total_added == 1 else 'cards'} added")
+                        parts.append(f"{total_added:,} {'note' if total_added == 1 else 'notes'} added")
                     if total_removed:
-                        parts.append(f"{total_removed:,} untouched new {'card' if total_removed == 1 else 'cards'} removed")
+                        parts.append(f"{total_removed:,} untouched new {'note' if total_removed == 1 else 'notes'} removed")
                     deck_word = "deck" if len(applied) == 1 else "decks"
                     summary = f"Updated {len(applied)} {deck_word}: {', '.join(parts) if parts else 'no changes'}."
                     if errors:
@@ -1899,22 +2220,37 @@ class ImporterController:
                 pass
             self._update_dialog = None
 
+    def on_anki_sync_finished(self) -> None:
+        if self.anki_closing() or self.anki_syncing():
+            return
+        if self._pending_auto_update and getattr(self.mw, "state", None) == "deckBrowser":
+            queued = dict(self._pending_auto_update)
+            self._pending_auto_update.clear()
+            media_queued = {did: deck for (kind, did), deck in queued.items() if kind == "media"}
+            study_queued = {sid: deck for (kind, sid), deck in queued.items() if kind == "study"}
+            self.maybe_auto_update_decks(media_queued, study_decks_by_id=study_queued)
+        self.maybe_check_study_updates_in_background(force=self._study_startup_pending)
+
     def on_profile_open(self) -> None:
         self._reset_state()
         settings = self.get_settings()
-        if (
-            self.schedule is not None
-            and settings.setup_done
-            and settings.importer.enabled
-            and not self._coverage_handles_in_anki(settings)
-        ):
+        if self.schedule is not None and settings.setup_done and settings.importer.enabled:
             scheduled_gen = self.get_profile_gen()
-            self.schedule(
-                UPDATE_CHECK_STARTUP_DELAY_MS,
-                lambda: self.maybe_check_updates_in_background()
-                if scheduled_gen == self.get_profile_gen()
-                else None,
-            )
+            self._study_startup_pending = True
+
+            def _run_study_startup_check() -> None:
+                if scheduled_gen != self.get_profile_gen():
+                    return
+                self.maybe_check_study_updates_in_background(force=True)
+
+            def _run_media_startup_check() -> None:
+                if scheduled_gen != self.get_profile_gen():
+                    return
+                if not self._coverage_handles_in_anki(self.get_settings()):
+                    self.maybe_check_updates_in_background()
+
+            self.schedule(STUDY_UPDATE_STARTUP_DELAY_MS, _run_study_startup_check)
+            self.schedule(UPDATE_CHECK_STARTUP_DELAY_MS, _run_media_startup_check)
 
     def on_profile_close(self) -> None:
         self._reset_state()
