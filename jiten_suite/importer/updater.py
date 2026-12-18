@@ -24,9 +24,14 @@ from ..client import (
     DOWNLOAD_TYPE_TOP_DECK_FREQ,
     DOWNLOAD_TYPE_TOP_GLOBAL_FREQ,
 )
-from ..imported_decks import ImportedDeckLink
+from ..imported_decks import ImportedDeckLink, merge_imported_note_tracking
 from ..settings import NoteTypeMapping, Settings, normalize_parent_deck
-from .field_map_ui import clean_field_map_for_notetype, field_map_has_word, sync_fields_from_field_map
+from .field_map import (
+    clean_field_map_for_notetype,
+    field_map_has_word,
+    sync_fields_from_field_map,
+    validate_saved_field_map,
+)
 from .importer import ImportResult, ImportValidationError, _clean_deck_segment, remove_temp_file, validate_apkg_bytes
 
 # Fields Jiten .apkg exports always leave empty. If any of these has content on a New card,
@@ -626,8 +631,8 @@ def plan_deck_update(
         custom_model = col.models.get(int(link.target_notetype_id))
         if isinstance(custom_model, dict):
             custom_fields = list(col.models.field_names(custom_model))
-            cleaned_map = clean_field_map_for_notetype(link.field_map, custom_fields)
-            if len(cleaned_map) == len(link.field_map) and field_map_has_word(cleaned_map):
+            cleaned_map, is_complete = validate_saved_field_map(link.field_map, custom_fields)
+            if is_complete:
                 target_mid: int | None = int(link.target_notetype_id)
                 plan_field_map = cleaned_map
             else:
@@ -918,37 +923,15 @@ def merge_link_after_update(
     download_payload: dict[str, Any] | None = None,
 ) -> ImportedDeckLink:
     """Returns an updated ImportedDeckLink reflecting applied additions, removals, and fresh Jiten counts."""
-    removed_nids = set(result.removed_note_ids)
-    kept_nids = [nid for nid in link.imported_note_ids if nid not in removed_nids]
-    seen_nids = set(kept_nids)
-    for nid in result.added_note_ids:
-        if nid not in seen_nids:
-            seen_nids.add(nid)
-            kept_nids.append(nid)
-
-    # Drop keys for notes that the updater itself removed (so if a later reparse restores them,
-    # they aren't mistaken for user-deleted cards), while keeping keys for manually deleted cards.
-    removed_keys = set(result.removed_word_keys)
-    kept_keys = [k for k in link.imported_word_keys if k not in removed_keys]
-    seen_keys = set(kept_keys)
-    for key in result.added_word_keys:
-        if key not in seen_keys:
-            seen_keys.add(key)
-            kept_keys.append(key)
-
-    kept_hashes = {
-        nid: h for nid, h in link.imported_note_hashes.items() if nid not in removed_nids
-    }
-    for nid, h in result.added_note_hashes.items():
-        if nid > 0 and h:
-            kept_hashes[nid] = h
-
-    kept_word_ids = {
-        nid: pair for nid, pair in link.imported_note_word_ids.items() if nid not in removed_nids
-    }
-    for nid, pair in result.added_note_word_ids.items():
-        if nid > 0:
-            kept_word_ids[nid] = pair
+    tracking = merge_imported_note_tracking(
+        link,
+        added_note_ids=result.added_note_ids,
+        added_word_keys=result.added_word_keys,
+        added_note_hashes=result.added_note_hashes,
+        added_note_word_ids=result.added_note_word_ids,
+        removed_note_ids=result.removed_note_ids,
+        removed_word_keys=result.removed_word_keys,
+    )
 
     return ImportedDeckLink(
         anki_deck_id=link.anki_deck_id,
@@ -970,12 +953,12 @@ def merge_link_after_update(
         dismissed_unique_word_count=None,
         dismissed_children_count=None,
         ignore_updates=link.ignore_updates,
-        imported_note_ids=kept_nids,
-        imported_word_keys=kept_keys,
-        imported_note_hashes=kept_hashes,
+        imported_note_ids=tracking.note_ids,
+        imported_word_keys=tracking.word_keys,
+        imported_note_hashes=tracking.note_hashes,
         study_deck_id=link.study_deck_id,
         study_deck_title=link.study_deck_title,
         target_notetype_id=link.target_notetype_id,
         field_map=dict(link.field_map),
-        imported_note_word_ids=kept_word_ids,
+        imported_note_word_ids=tracking.note_word_ids,
     )

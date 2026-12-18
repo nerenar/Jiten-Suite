@@ -558,7 +558,7 @@ def build_note_type_mapping(
         return None
     parse_words = False
     if custom_field_map:
-        from .field_map_ui import sync_fields_from_field_map
+        from .field_map import sync_fields_from_field_map
 
         word_field, reading_field, parse_words = sync_fields_from_field_map(custom_field_map)
         if word_field in field_names:

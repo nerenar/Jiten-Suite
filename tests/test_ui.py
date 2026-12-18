@@ -794,7 +794,6 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             on_check_all=fake_check_all,
             on_apply_all=lambda _sel, _rem, _done: None,
             on_skip_all=lambda: None,
-            on_set_remove_pref=lambda _v: None,
         )
         self.addCleanup(dlg.close)
 
@@ -1079,12 +1078,12 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
                 has_update_badge=True, authenticated=True, download_prefs=settings.importer.download_prefs,
                 default_remove_unstudied=True, on_check=lambda *a: None, on_apply=lambda *a: None,
                 on_skip=lambda: None, on_unlink=lambda: (True, ""),
-                on_set_ignore=lambda *a: None, on_set_remove_pref=lambda *a: None,
+                on_set_ignore=lambda *a: None,
             ),
             UpdateAllDecksDialog(
                 None, deck_count=2, default_remove_unstudied=True,
                 on_check_all=lambda *a: None, on_apply_all=lambda *a: None,
-                on_skip_all=lambda: None, on_set_remove_pref=lambda *a: None,
+                on_skip_all=lambda: None,
             ),
             FrequencyRanksDialog(
                 None, show_overall=True, show_custom_lists=True,
@@ -1376,8 +1375,6 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             skipped_deleted=1,
             protected_removed=0,
         )
-        pref_calls = []
-
         dlg = DeckUpdateDialog(
             None,
             link=link,
@@ -1392,7 +1389,6 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             on_skip=lambda: None,
             on_unlink=lambda: (True, ""),
             on_set_ignore=lambda _v: None,
-            on_set_remove_pref=lambda v: pref_calls.append(v),
         )
         self.addCleanup(dlg.close)
         QApplication.processEvents()
@@ -1400,9 +1396,10 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.assertIn("untouched new note", dlg.remove_check.text())
         self.assertIn("Skipped 1 previously deleted note", dlg.status_label.text())
         dlg.remove_check.setChecked(True)
+        self.assertTrue(dlg.remove_check.isChecked())
         dlg.remove_check.setChecked(False)
+        self.assertFalse(dlg.remove_check.isChecked())
         dlg.reject()
-        self.assertEqual(pref_calls, [])
 
     def test_settings_enable_deck_updates_toggle_controls_sub_options(self):
         dlg = SettingsDialog(
@@ -1460,7 +1457,6 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
                 on_check_all=lambda _progress, done, res=results: done(res),
                 on_apply_all=lambda *_a: None,
                 on_skip_all=lambda: None,
-                on_set_remove_pref=lambda _v: None,
             )
             self.addCleanup(dlg.close)
             QApplication.processEvents()

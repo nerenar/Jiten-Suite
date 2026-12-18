@@ -398,7 +398,7 @@ class SuiteSettingsAndUpgradeTests(unittest.TestCase):
                         imported_store=imported_store,
                     )
                     self.assertEqual(imp_ctrl.has_cached_update_for_anki_deck(10), imp_on)
-                    self.assertEqual(imp_ctrl._coverage_handles_in_anki(s), cov_on)
+                    self.assertEqual(imp_ctrl._updater.coverage_handles_in_anki(s), cov_on)
 
                     # 4. Deck gear menu and Browser menu respect deck_tools and importer independently.
                     dt_ctrl = DeckToolsController(

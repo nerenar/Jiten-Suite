@@ -378,13 +378,13 @@ class DeckUpdateLinkTests(unittest.TestCase):
             # 1. Opt-in disabled -> neither runs nor defers.
             ctrl.maybe_auto_update_decks({500: updated_deck})
             self.assertEqual(bg_calls, [])
-            self.assertEqual(ctrl._pending_auto_update, {})
+            self.assertEqual(ctrl._updater.pending_auto_update, {})
 
             # 2. Opt-in enabled while reviewing -> defers instead of interrupting review.
             settings.importer.auto_update_linked_decks = True
             ctrl.maybe_auto_update_decks({500: updated_deck})
             self.assertEqual(bg_calls, [])
-            self.assertIn(("media", 500), ctrl._pending_auto_update)
+            self.assertIn(("media", 500), ctrl._updater.pending_auto_update)
 
             # 3. Returning to deckBrowser drains the deferred update cleanly.
             ctrl.mw.state = "deckBrowser"
@@ -394,8 +394,8 @@ class DeckUpdateLinkTests(unittest.TestCase):
             settings.importer.auto_update_linked_decks = False
             bg_calls[0]([])
             self.assertFalse(ctrl._import_inflight)
-            self.assertFalse(ctrl._auto_update_attempted)
-            self.assertEqual(ctrl._pending_auto_update, {})
+            self.assertFalse(ctrl._updater.auto_update_attempted)
+            self.assertEqual(ctrl._updater.pending_auto_update, {})
 
     def test_auto_update_retries_transient_errors_and_suppresses_permanent_ones(self) -> None:
         from jiten_suite.client import JitenError, MediaDeck
@@ -453,19 +453,19 @@ class DeckUpdateLinkTests(unittest.TestCase):
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
             self.assertEqual(len(bg_callbacks), 1)
             bg_callbacks[0][1](JitenError("network", "offline"))
-            self.assertNotIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+            self.assertNotIn(("study", 77, 3, 0), ctrl._updater.auto_update_attempted)
 
             # Retries on next check; server error also clears signature.
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
             self.assertEqual(len(bg_callbacks), 2)
             bg_callbacks[1][1](JitenError("server", "502"))
-            self.assertNotIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+            self.assertNotIn(("study", 77, 3, 0), ctrl._updater.auto_update_attempted)
 
             # Permanent bad_request stays suppressed for the session.
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
             self.assertEqual(len(bg_callbacks), 3)
             bg_callbacks[2][1](JitenError("bad_request", "400"))
-            self.assertIn(("study", 77, 3, 0), ctrl._auto_update_attempted)
+            self.assertIn(("study", 77, 3, 0), ctrl._updater.auto_update_attempted)
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
             self.assertEqual(len(bg_callbacks), 3)
 
@@ -660,7 +660,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                     open_settings=lambda: None, run_background=lambda *args: None,
                     get_profile_name=lambda: "Main", imported_store=store,
                 )
-                ctrl._save_update("Main", link, updated_link, res)
+                ctrl._updater.save_update("Main", link, updated_link, res)
 
                 # Undo must restore both the notes and the ability to preview the same changes again.
                 out = col.undo()
@@ -1290,18 +1290,18 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 deck_id=9, media_type=0, original_title="Legacy List", unique_word_count=4, study_deck_id=9, building=True
             )
             ctrl.maybe_auto_update_decks({5: media_upd}, study_decks_by_id={5: study_upd, 9: building_study})
-            self.assertIn(("media", 5), ctrl._pending_auto_update)
-            self.assertIn(("study", 5), ctrl._pending_auto_update)
+            self.assertIn(("media", 5), ctrl._updater.pending_auto_update)
+            self.assertIn(("study", 5), ctrl._updater.pending_auto_update)
             # Building Smart Deck must be skipped.
-            self.assertNotIn(("study", 9), ctrl._pending_auto_update)
+            self.assertNotIn(("study", 9), ctrl._updater.pending_auto_update)
 
             # Legacy Study Deck #9 (once not building) triggers baseline auto-update.
             ready_legacy = MediaDeck(deck_id=9, media_type=0, original_title="Legacy List", unique_word_count=4, study_deck_id=9)
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={9: ready_legacy})
-            self.assertIn(("study", 9), ctrl._pending_auto_update)
+            self.assertIn(("study", 9), ctrl._updater.pending_auto_update)
 
             # Study deck background check runs even when Coverage In Anki handles media decks!
-            self.assertTrue(ctrl._coverage_handles_in_anki(settings))
+            self.assertTrue(ctrl._updater.coverage_handles_in_anki(settings))
             bg_calls.clear()
             ctrl.maybe_check_study_updates_in_background(force=True)
             self.assertEqual(len(bg_calls), 1)
@@ -1310,7 +1310,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
         from types import SimpleNamespace
         from jiten_suite.card_info.controller import CardInfoController
         from jiten_suite.deck_tools.suspend import collect_new_deck_cards
-        from jiten_suite.importer.field_map_ui import (
+        from jiten_suite.importer.field_map import (
             clean_field_map_for_notetype,
             field_map_has_word,
             sync_fields_from_field_map,
@@ -1515,7 +1515,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 col.close()
 
     def test_custom_notetype_filters_cloze_detects_renamed_field_and_warns_sync_conflict(self) -> None:
-        from jiten_suite.importer.field_map_ui import list_anki_notetypes
+        from jiten_suite.importer.field_map import list_anki_notetypes
         from jiten_suite.importer.importer import register_deck_with_sync
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1591,6 +1591,61 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 self.assertEqual(rplan.matched_count, 1)
             finally:
                 col.close()
+
+    def test_shared_field_map_validation_and_note_tracking_helpers(self) -> None:
+        from jiten_suite.imported_decks import merge_imported_note_tracking
+        from jiten_suite.importer.field_map import validate_saved_field_map
+
+        # validate_saved_field_map requires all mapped fields to still exist and include a Word field.
+        self.assertEqual(
+            validate_saved_field_map({"Word": "Expression", "Def": "MainDefinition"}, ["Word", "Def"]),
+            ({"Word": "Expression", "Def": "MainDefinition"}, True),
+        )
+        self.assertEqual(
+            validate_saved_field_map({"Word": "Expression", "Def": "MainDefinition"}, ["Word", "Meaning"]),
+            ({"Word": "Expression"}, False),
+        )
+        self.assertEqual(
+            validate_saved_field_map({"Def": "MainDefinition"}, ["Word", "Def"]),
+            ({"Def": "MainDefinition"}, False),
+        )
+        self.assertEqual(validate_saved_field_map({}, ["Word", "Def"]), ({}, False))
+
+        # merge_imported_note_tracking preserves order, deduplicates, drops updater removals, and keeps prior entries.
+        prior = ImportedDeckLink(
+            anki_deck_id=10,
+            jiten_deck_id=50,
+            imported_note_ids=[1, 2],
+            imported_word_keys=["id:10:0", "id:20:0", "id:99:0"],
+            imported_note_hashes={1: "h1", 2: "h2"},
+            imported_note_word_ids={1: (10, 0), 2: (20, 0)},
+        )
+        merged = merge_imported_note_tracking(
+            prior,
+            added_note_ids=[2, 3],
+            added_word_keys=["id:10:0", "id:30:0"],
+            added_note_hashes={3: "h3", 0: "ignored", 4: ""},
+            added_note_word_ids={3: (30, 1), 0: (1, 0)},
+            removed_note_ids=[2],
+            removed_word_keys=["id:20:0"],
+        )
+        self.assertEqual(merged.note_ids, [1, 2, 3])
+        self.assertEqual(merged.word_keys, ["id:10:0", "id:99:0", "id:30:0"])
+        self.assertEqual(merged.note_hashes, {1: "h1", 3: "h3"})
+        self.assertEqual(merged.note_word_ids, {1: (10, 0), 3: (30, 1)})
+
+        # Starting from no prior link produces clean initial tracking.
+        fresh = merge_imported_note_tracking(
+            None,
+            added_note_ids=[5, 5, 6],
+            added_word_keys=["id:50:0", "id:50:0"],
+            added_note_hashes={5: "h5"},
+            added_note_word_ids={5: (50, 0)},
+        )
+        self.assertEqual(fresh.note_ids, [5, 6])
+        self.assertEqual(fresh.word_keys, ["id:50:0"])
+        self.assertEqual(fresh.note_hashes, {5: "h5"})
+        self.assertEqual(fresh.note_word_ids, {5: (50, 0)})
 
 
 if __name__ == "__main__":

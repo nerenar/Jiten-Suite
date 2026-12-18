@@ -72,12 +72,12 @@ from ..qt_helpers import (
     status_color as _status_color,
     wrap_label as _wrap,
 )
-from .field_map_ui import (
-    FieldMappingDialog,
-    clean_field_map_for_notetype,
+from .field_map import (
     field_map_has_word,
     is_default_jiten_notetype,
+    validate_saved_field_map,
 )
+from .field_map_ui import FieldMappingDialog
 from ..settings import (
     DEFAULT_GLOBAL_MAX_FREQ,
     DEFAULT_GLOBAL_MIN_FREQ,
@@ -2619,8 +2619,8 @@ class ImporterDialog(QDialog):
             return
         _nt_name, nt_fields = info
         raw_saved = self._saved_notetype_maps.get(str(mid)) or {}
-        saved = clean_field_map_for_notetype(raw_saved, nt_fields)
-        if len(saved) == len(raw_saved) and field_map_has_word(saved):
+        saved, is_complete = validate_saved_field_map(raw_saved, nt_fields)
+        if is_complete:
             self._selected_notetype_id = mid
             self._selected_field_map = saved
             self._sync_notetype_controls()

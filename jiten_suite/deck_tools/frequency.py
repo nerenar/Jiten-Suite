@@ -176,7 +176,7 @@ def collect_reposition_candidates(
         if mapping is None:
             fmap = (deck_field_maps or {}).get((int(did), mid_i))
             if fmap:
-                from ..importer.field_map_ui import sync_fields_from_field_map
+                from ..importer.field_map import sync_fields_from_field_map
 
                 wf, rf, pw = sync_fields_from_field_map(fmap)
                 if wf:

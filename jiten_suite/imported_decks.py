@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Iterable
 
 from .anki_helpers import profile_slug as _profile_slug
 from .covers import write_atomic
@@ -103,6 +103,71 @@ def _clean_word_id_map(value: object) -> dict[int, tuple[int, int]]:
         if wid > 0 and 0 <= ridx <= 255:
             out[nid] = (wid, ridx)
     return out
+
+
+@dataclass(frozen=True)
+class ImportedNoteTracking:
+    """Merged per-link note tracking state used by initial imports and incremental updates."""
+
+    note_ids: list[int]
+    word_keys: list[str]
+    note_hashes: dict[int, str]
+    note_word_ids: dict[int, tuple[int, int]]
+
+
+def merge_imported_note_tracking(
+    prior: ImportedDeckLink | None,
+    *,
+    added_note_ids: Iterable[int] = (),
+    added_word_keys: Iterable[str] = (),
+    added_note_hashes: dict[int, str] | None = None,
+    added_note_word_ids: dict[int, tuple[int, int]] | None = None,
+    removed_note_ids: Iterable[int] = (),
+    removed_word_keys: Iterable[str] = (),
+) -> ImportedNoteTracking:
+    """Merges added and updater-removed note records onto a prior link while preserving order."""
+    removed_nids = set(removed_note_ids)
+    kept_nids = [nid for nid in (prior.imported_note_ids if prior else ()) if nid not in removed_nids]
+    seen_nids = set(kept_nids)
+    for nid in added_note_ids:
+        if nid not in seen_nids:
+            seen_nids.add(nid)
+            kept_nids.append(nid)
+
+    # Drop keys for notes that the updater itself removed (so if a later reparse restores them,
+    # they aren't mistaken for user-deleted cards), while keeping keys for manually deleted cards.
+    removed_keys = set(removed_word_keys)
+    kept_keys = [k for k in (prior.imported_word_keys if prior else ()) if k not in removed_keys]
+    seen_keys = set(kept_keys)
+    for key in added_word_keys:
+        if key not in seen_keys:
+            seen_keys.add(key)
+            kept_keys.append(key)
+
+    kept_hashes = {
+        nid: h
+        for nid, h in (prior.imported_note_hashes.items() if prior else ())
+        if nid not in removed_nids
+    }
+    for nid, h in (added_note_hashes or {}).items():
+        if nid > 0 and h:
+            kept_hashes[nid] = h
+
+    kept_word_ids = {
+        nid: pair
+        for nid, pair in (prior.imported_note_word_ids.items() if prior else ())
+        if nid not in removed_nids
+    }
+    for nid, pair in (added_note_word_ids or {}).items():
+        if nid > 0:
+            kept_word_ids[nid] = pair
+
+    return ImportedNoteTracking(
+        note_ids=kept_nids,
+        word_keys=kept_keys,
+        note_hashes=kept_hashes,
+        note_word_ids=kept_word_ids,
+    )
 
 
 @dataclass

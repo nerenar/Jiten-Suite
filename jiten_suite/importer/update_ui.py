@@ -26,12 +26,12 @@ from ..client import DOWNLOAD_TYPE_FULL, ORDER_IMPORT_ORDER, DownloadOptions, bu
 from ..imported_decks import ImportedDeckLink
 from ..qt_helpers import fit_dialog_height, qt_enum as _enum, wrap_label
 from ..settings import DEFAULT_ORDER, DownloadPreferences
-from .field_map_ui import (
-    FieldMappingDialog,
-    clean_field_map_for_notetype,
+from .field_map import (
     field_map_has_word,
     is_default_jiten_notetype,
+    validate_saved_field_map,
 )
+from .field_map_ui import FieldMappingDialog
 from .updater import DeckUpdatePlan, DeckUpdateResult, describe_download_payload
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -163,7 +163,6 @@ class DeckUpdateDialog(QDialog):
         on_skip: Callable[[], None],
         on_unlink: Callable[[], tuple[bool, str]] | None = None,
         on_set_ignore: Callable[[bool], None],
-        on_set_remove_pref: Callable[[bool], None],
         coverage_enabled: bool = True,
         notetypes: list[tuple[int, str, list[str]]] | None = None,
         saved_notetype_maps: dict[str, dict[str, str]] | None = None,
@@ -179,7 +178,6 @@ class DeckUpdateDialog(QDialog):
         self._on_skip = on_skip
         self._on_unlink = on_unlink
         self._on_set_ignore = on_set_ignore
-        self._on_set_remove_pref = on_set_remove_pref
         self._coverage_enabled = coverage_enabled
         self._notetypes: list[tuple[int, str, list[str]]] = list(notetypes or [])
         self._notetype_by_id: dict[int, tuple[str, list[str]]] = {
@@ -485,8 +483,8 @@ class DeckUpdateDialog(QDialog):
         raw_existing = (
             self._selected_field_map if mid == self._selected_notetype_id else self._saved_notetype_maps.get(str(mid))
         ) or {}
-        cleaned = clean_field_map_for_notetype(raw_existing, nt_fields)
-        if len(cleaned) == len(raw_existing) and field_map_has_word(cleaned):
+        cleaned, is_complete = validate_saved_field_map(raw_existing, nt_fields)
+        if is_complete:
             self._commit_notetype(mid, cleaned)
             return
         picked = self._open_field_mapper_for(mid, cleaned)
@@ -788,13 +786,11 @@ class UpdateAllDecksDialog(QDialog):
             None,
         ],
         on_skip_all: Callable[[], None],
-        on_set_remove_pref: Callable[[bool], None],
     ):
         super().__init__(parent)
         self._on_check_all = on_check_all
         self._on_apply_all = on_apply_all
         self._on_skip_all = on_skip_all
-        self._on_set_remove_pref = on_set_remove_pref
         self._plans_by_deck: dict[int, tuple[ImportedDeckLink, DeckUpdatePlan]] = {}
         self._busy = False
         self._closed = False
