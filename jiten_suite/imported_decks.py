@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
-from .anki_helpers import profile_slug as _profile_slug
+from .anki_helpers import profile_slug as _profile_slug, safe_deck_and_child_ids
 from .covers import write_atomic
 
 
@@ -373,19 +375,61 @@ class ImportedDeckLink:
 class ImportedDeckStore:
     """Persists imported Jiten deck links per Anki profile inside user_files/."""
 
-    def __init__(self, root_dir: str):
+    def __init__(
+        self,
+        root_dir: str,
+        *,
+        on_corrupt_backup: Callable[[str, str], None] | None = None,
+    ):
         self.root_dir = root_dir
+        self._on_corrupt_backup = on_corrupt_backup
+        self._backed_up_corrupt: set[str] = set()
 
     def _path(self, profile_name: str) -> str:
         return os.path.join(self.root_dir, f"imported_decks_{_profile_slug(profile_name)}.json")
 
-    def _read_raw(self, profile_name: str) -> dict[str, Any]:
+    def _read_raw_checked(self, profile_name: str) -> tuple[dict[str, Any], bool]:
+        path = self._path(profile_name)
         try:
-            with open(self._path(profile_name), "r", encoding="utf-8") as handle:
+            with open(path, "r", encoding="utf-8") as handle:
                 parsed = json.load(handle)
+        except FileNotFoundError:
+            return {}, False
         except (OSError, ValueError):
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
+            return {}, True
+        if not isinstance(parsed, dict):
+            return {}, True
+        if "decks" in parsed and not isinstance(parsed.get("decks"), list):
+            return {}, True
+        return parsed, False
+
+    def _backup_corrupt_file(self, profile_name: str) -> str | None:
+        path = self._path(profile_name)
+        if path in self._backed_up_corrupt or not os.path.exists(path):
+            return None
+        backup = f"{path}.corrupt"
+        if os.path.exists(backup):
+            ts = int(time.time())
+            candidate = f"{path}.corrupt.{ts}"
+            suffix = 1
+            while os.path.exists(candidate):
+                candidate = f"{path}.corrupt.{ts}.{suffix}"
+                suffix += 1
+            backup = candidate
+        try:
+            shutil.copy2(path, backup)
+        except OSError:
+            return None
+        self._backed_up_corrupt.add(path)
+        if self._on_corrupt_backup is not None:
+            self._on_corrupt_backup(path, backup)
+        return backup
+
+    def _read_raw(self, profile_name: str) -> dict[str, Any]:
+        parsed, corrupt = self._read_raw_checked(profile_name)
+        if corrupt:
+            self._backup_corrupt_file(profile_name)
+        return parsed
 
     def load(self, profile_name: str) -> list[ImportedDeckLink]:
         parsed = self._read_raw(profile_name)
@@ -400,7 +444,11 @@ class ImportedDeckStore:
         return links
 
     def save(self, profile_name: str, links: list[ImportedDeckLink]) -> None:
-        existing = self._read_raw(profile_name)
+        existing, corrupt = self._read_raw_checked(profile_name)
+        path = self._path(profile_name)
+        if corrupt and path not in self._backed_up_corrupt:
+            if self._backup_corrupt_file(profile_name) is None:
+                raise OSError(f"Could not back up unreadable linked-decks file before saving: {path}")
         doc: dict[str, Any] = {"version": 1, "decks": [link.to_dict() for link in links]}
         if isinstance(existing.get("last_update_check"), (int, float)):
             doc["last_update_check"] = float(existing["last_update_check"])
@@ -423,7 +471,8 @@ class ImportedDeckStore:
             if kept_study:
                 doc["remote_study_counts"] = kept_study
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_atomic(self._path(profile_name), payload)
+        write_atomic(path, payload)
+        self._backed_up_corrupt.discard(path)
 
     def load_update_cache(self, profile_name: str) -> tuple[float, dict[int, tuple[int, int]]]:
         """Returns (last_checked_epoch, {jiten_deck_id: (unique_word_count, children_deck_count)})."""
@@ -451,7 +500,10 @@ class ImportedDeckStore:
         remote_counts: dict[int, tuple[int, int]],
     ) -> None:
         """Persists fallback update check timestamp and remote deck counts alongside saved links."""
-        existing = self._read_raw(profile_name)
+        existing, corrupt = self._read_raw_checked(profile_name)
+        if corrupt:
+            self._backup_corrupt_file(profile_name)
+            return
         decks = existing.get("decks") if isinstance(existing.get("decks"), list) else []
         doc: dict[str, Any] = {
             "version": 1,
@@ -468,7 +520,9 @@ class ImportedDeckStore:
         if isinstance(existing.get("remote_study_counts"), dict):
             doc["remote_study_counts"] = existing["remote_study_counts"]
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_atomic(self._path(profile_name), payload)
+        path = self._path(profile_name)
+        write_atomic(path, payload)
+        self._backed_up_corrupt.discard(path)
 
     def load_study_update_cache(self, profile_name: str) -> tuple[float, dict[int, int]]:
         parsed = self._read_raw(profile_name)
@@ -492,7 +546,10 @@ class ImportedDeckStore:
         checked_at: float,
         remote_counts: dict[int, int],
     ) -> None:
-        existing = self._read_raw(profile_name)
+        existing, corrupt = self._read_raw_checked(profile_name)
+        if corrupt:
+            self._backup_corrupt_file(profile_name)
+            return
         decks = existing.get("decks") if isinstance(existing.get("decks"), list) else []
         doc: dict[str, Any] = {
             "version": 1,
@@ -509,7 +566,9 @@ class ImportedDeckStore:
         if isinstance(existing.get("remote_counts"), dict):
             doc["remote_counts"] = existing["remote_counts"]
         payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_atomic(self._path(profile_name), payload)
+        path = self._path(profile_name)
+        write_atomic(path, payload)
+        self._backed_up_corrupt.discard(path)
 
     def note_word_ids_map(self, profile_name: str) -> dict[int, tuple[int, int]]:
         out: dict[int, tuple[int, int]] = {}
@@ -615,3 +674,22 @@ class ImportedDeckStore:
             except OSError:
                 pass
         return live
+
+    def deck_field_maps(self, profile_name: str, col: Any = None) -> dict[tuple[int, int], dict[str, str]]:
+        """Returns {(anki_deck_id, target_notetype_id): field_map} for linked custom-notetype decks (including subdecks)."""
+        links = self.load(profile_name)
+        exact: dict[tuple[int, int], dict[str, str]] = {}
+        inherited: dict[tuple[int, int], dict[str, str]] = {}
+        for link in links:
+            if not link.has_custom_notetype or not link.target_notetype_id:
+                continue
+            mid = int(link.target_notetype_id)
+            fmap = dict(link.field_map)
+            exact[(int(link.anki_deck_id), mid)] = fmap
+            if col is not None:
+                for child_did in safe_deck_and_child_ids(col, int(link.anki_deck_id)):
+                    if child_did != int(link.anki_deck_id):
+                        inherited[(int(child_did), mid)] = fmap
+        out = dict(inherited)
+        out.update(exact)
+        return out

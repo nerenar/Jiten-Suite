@@ -469,6 +469,87 @@ class DeckUpdateLinkTests(unittest.TestCase):
             ctrl.maybe_auto_update_decks({}, study_decks_by_id={77: deck3})
             self.assertEqual(len(bg_callbacks), 3)
 
+    def test_auto_update_requeues_remaining_decks_on_rate_limit(self):
+        from jiten_suite.client import JitenError, MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import ImporterSettings, Settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "imported.json"))
+            store.record(
+                "Main",
+                ImportedDeckLink(
+                    anki_deck_id=101,
+                    anki_deck_name="Deck 1",
+                    jiten_deck_id=1,
+                    jiten_unique_word_count=10,
+                    download_payload={"deckId": 1},
+                ),
+            )
+            store.record(
+                "Main",
+                ImportedDeckLink(
+                    anki_deck_id=102,
+                    anki_deck_name="Deck 2",
+                    jiten_deck_id=2,
+                    jiten_unique_word_count=10,
+                    download_payload={"deckId": 2},
+                ),
+            )
+
+            class _FakeDecks:
+                def get(self, did, default=False):
+                    return {"id": did} if did in (101, 102) else None
+
+            class _FakeCol:
+                decks = _FakeDecks()
+
+            class _FakeMw:
+                col = _FakeCol()
+                state = "deckBrowser"
+
+            settings = Settings(
+                api_key="ak_test",
+                setup_done=True,
+                importer=ImporterSettings(enabled=True, auto_update_linked_decks=True),
+            )
+            bg_callbacks = []
+            ctrl = ImporterController(
+                mw=_FakeMw(),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda fn, ok, fail: bg_callbacks.append((ok, fail)),
+                get_profile_name=lambda: "Main",
+                imported_store=store,
+            )
+            deck1 = MediaDeck(deck_id=1, media_type=1, original_title="Deck 1", unique_word_count=15)
+            deck2 = MediaDeck(deck_id=2, media_type=1, original_title="Deck 2", unique_word_count=15)
+
+            # Hit 429 on Deck 1: both Deck 1 and untouched Deck 2 get queued for retry.
+            ctrl.maybe_auto_update_decks({1: deck1, 2: deck2})
+            self.assertEqual(len(bg_callbacks), 1)
+            bg_callbacks[0][1](JitenError("rate_limited", "Too many requests.", 429, retry_after=60))
+            self.assertIn(("media", 1), ctrl._updater.pending_auto_update)
+            self.assertIn(("media", 2), ctrl._updater.pending_auto_update)
+
+            # Returning to deckBrowser while cooldown is still active keeps them queued without calling the API.
+            ctrl.on_state_change("deckBrowser", "review")
+            self.assertEqual(len(bg_callbacks), 1)
+            self.assertIn(("media", 1), ctrl._updater.pending_auto_update)
+            self.assertIn(("media", 2), ctrl._updater.pending_auto_update)
+
+            # Once cooldown clears, returning to deckBrowser resumes automatically.
+            ctrl._rate_limiter._until.clear()
+            ctrl.on_state_change("deckBrowser", "review")
+            self.assertEqual(len(bg_callbacks), 2)
+            self.assertEqual(ctrl._updater.pending_auto_update, {})
+
 
 @unittest.skipIf(Collection is None, "anki package not installed")
 class DeckUpdaterCollectionTests(unittest.TestCase):
@@ -1646,6 +1727,251 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
         self.assertEqual(fresh.word_keys, ["id:50:0"])
         self.assertEqual(fresh.note_hashes, {5: "h5"})
         self.assertEqual(fresh.note_word_ids, {5: (50, 0)})
+
+    def test_revalidates_custom_mapping_before_write_preserves_corrupt_links_and_guards_empty_auto_update(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from jiten_suite.client import MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.importer.updater import import_custom_notes_into_collection
+        from jiten_suite.settings import ImporterSettings, Settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            col, did, _model = self._setup_collection(tmp)
+            try:
+                basic = col.models.by_name("Basic")
+                basic_mid = int(basic["id"])
+                apkg = _build_apkg_bytes([(1, _make_lapis_fields("猫", "ねこ", word_id=10), "")])
+                incoming = read_apkg_notes(apkg)
+
+                # 1a. Preview succeeds while Back exists, then Back is renamed before apply_deck_update -> refuses to write!
+                link = ImportedDeckLink(
+                    anki_deck_id=did,
+                    jiten_deck_id=601,
+                    anki_deck_name="Rename Race",
+                    download_payload={"format": 1, "downloadType": 1},
+                    target_notetype_id=basic_mid,
+                    field_map={"Front": "Expression", "Back": "MainDefinition"},
+                )
+                plan = plan_deck_update(col, link, incoming)
+                self.assertFalse(plan.missing_custom_notetype)
+                self.assertEqual(len(plan.to_add), 1)
+                basic["flds"][1]["name"] = "Meaning"
+                col.models.save(basic)
+                with self.assertRaisesRegex(RuntimeError, "renamed or deleted"):
+                    apply_deck_update(col, plan, remove_unstudied=False)
+                self.assertEqual(col.find_notes(f"did:{did}"), [])
+
+                # 1b. Stale mapping passed directly to import_custom_notes_into_collection also refuses to write.
+                with self.assertRaisesRegex(RuntimeError, "missing"):
+                    import_custom_notes_into_collection(
+                        col,
+                        apkg,
+                        target_deck_name="Stale Direct Import",
+                        target_notetype_id=basic_mid,
+                        field_map={"Front": "Expression", "Back": "MainDefinition"},
+                    )
+                self.assertIsNone(col.decks.id_for_name("Stale Direct Import"))
+            finally:
+                col.close()
+
+            # 2. Corrupt imported_decks JSON is backed up once (not repeatedly) and never wiped by cache writes.
+            backups: list[tuple[str, str]] = []
+            store = ImportedDeckStore(tmp, on_corrupt_backup=lambda p, b: backups.append((p, b)))
+            corrupt_path = store._path("Main")
+            with open(corrupt_path, "w", encoding="utf-8") as handle:
+                handle.write("{corrupt json")
+            self.assertEqual(store.load("Main"), [])
+            store.save_update_cache("Main", 1234.0, {10: (50, 1)})
+            store.save_study_update_cache("Main", 1235.0, {20: 5})
+            self.assertEqual(len(backups), 1)
+            self.assertTrue(os.path.exists(backups[0][1]))
+            # Original corrupt file was NOT overwritten by background cache writes.
+            with open(corrupt_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "{corrupt json")
+            # Explicit save writes new link while preserving backup on disk and resetting warning state.
+            store.record("Main", ImportedDeckLink(anki_deck_id=99, jiten_deck_id=123, anki_deck_name="Fresh"))
+            self.assertEqual(len(store.load("Main")), 1)
+            with open(backups[0][1], "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "{corrupt json")
+            # A later corruption after recovery backs up to a distinct file and notifies again.
+            with open(corrupt_path, "w", encoding="utf-8") as handle:
+                handle.write("{corrupt again")
+            self.assertEqual(store.load("Main"), [])
+            self.assertEqual(len(backups), 2)
+            self.assertNotEqual(backups[0][1], backups[1][1])
+            with open(backups[0][1], "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "{corrupt json")
+
+            # Valid JSON with malformed non-list "decks" is also treated as corrupt and not wiped by cache save.
+            store.record("Main", ImportedDeckLink(anki_deck_id=99, jiten_deck_id=123, anki_deck_name="Fresh"))
+            with open(corrupt_path, "w", encoding="utf-8") as handle:
+                handle.write('{"version": 1, "decks": "not-a-list"}')
+            store.save_update_cache("Main", 2000.0, {10: (1, 1)})
+            with open(corrupt_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), '{"version": 1, "decks": "not-a-list"}')
+
+            # If backing up a corrupt file fails, save() aborts with OSError instead of overwriting it.
+            store_ro = ImportedDeckStore(tmp)
+            from unittest.mock import patch as _patch
+
+            with _patch("jiten_suite.imported_decks.shutil.copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    store_ro.save("Main", [ImportedDeckLink(anki_deck_id=1, jiten_deck_id=2)])
+            with open(corrupt_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), '{"version": 1, "decks": "not-a-list"}')
+
+            # Failed link persistence in DeckUpdateController keeps old link, notifies user, and skips on_link_updated.
+            persist_notices: list[str] = []
+            link_updated_calls = 0
+
+            def _bump_link_updated() -> None:
+                nonlocal link_updated_calls
+                link_updated_calls += 1
+
+            bad_store = SimpleNamespace(
+                update_link=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("read-only")),
+            )
+            ctrl_err = ImporterController(
+                mw=SimpleNamespace(col=None, state="deckBrowser"),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: next_s,
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda *_a: None,
+                get_profile_name=lambda: "Main",
+                imported_store=bad_store,
+                on_link_updated=_bump_link_updated,
+                notify=lambda msg, _ms: persist_notices.append(msg),
+            )
+            orig_link = ImportedDeckLink(anki_deck_id=10, jiten_deck_id=20, ignore_updates=False)
+            kept_link, ok_saved = ctrl_err._updater._persist_link_change(
+                "Main", orig_link, ImportedDeckLink(anki_deck_id=10, jiten_deck_id=20, ignore_updates=True)
+            )
+            self.assertFalse(ok_saved)
+            self.assertEqual(kept_link, orig_link)
+            self.assertEqual(link_updated_calls, 0)
+            self.assertTrue(any("Could not save" in m for m in persist_notices), persist_notices)
+
+            # 3. Open Importer refreshes on Settings save even when enable_deck_updates is False.
+            refreshed: list[Settings] = []
+            prev_s = Settings(
+                api_key="ak_1",
+                setup_done=True,
+                title_language="romaji",
+                importer=ImporterSettings(enabled=True, enable_deck_updates=False),
+            )
+            next_s = Settings(
+                api_key="ak_1",
+                setup_done=True,
+                title_language="english",
+                importer=ImporterSettings(enabled=True, enable_deck_updates=False),
+            )
+            ctrl = ImporterController(
+                mw=SimpleNamespace(col=None, state="deckBrowser"),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: next_s,
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda *_a: None,
+                get_profile_name=lambda: "Main",
+                imported_store=store,
+            )
+            ctrl._dialog = SimpleNamespace(update_settings=lambda s: refreshed.append(s))
+            ctrl.on_settings_saved(prev_s, next_s)
+            self.assertEqual(len(refreshed), 1)
+            self.assertEqual(refreshed[0].title_language, "english")
+
+        # 4. Empty incoming automatic update defers instead of deleting all untouched new notes.
+        with tempfile.TemporaryDirectory() as tmp2:
+            col2, did2, model2 = self._setup_collection(tmp2)
+            try:
+                note = col2.new_note(model2)
+                for idx, val in enumerate(_make_lapis_fields("猫", "ねこ", word_id=10)):
+                    note.fields[idx] = val
+                col2.add_note(note, did2)
+                nid = int(note.id)
+                raw_flds, raw_tags = col2.db.first("select flds, tags from notes where id=?", nid)
+                from jiten_suite.importer.updater import note_content_hash
+
+                store2 = ImportedDeckStore(tmp2)
+                link2 = ImportedDeckLink(
+                    anki_deck_id=did2,
+                    jiten_deck_id=700,
+                    anki_deck_name="Empty Guard Deck",
+                    download_payload={"format": 1, "downloadType": 1},
+                    jiten_unique_word_count=10,
+                    jiten_children_count=1,
+                    imported_note_ids=[nid],
+                    imported_word_keys=[make_id_key(10, 0)],
+                    imported_note_hashes={nid: note_content_hash(raw_flds, raw_tags)},
+                )
+                store2.record("Main", link2)
+                s_auto = Settings(
+                    api_key="ak_test",
+                    setup_done=True,
+                    importer=ImporterSettings(
+                        enabled=True,
+                        enable_deck_updates=True,
+                        auto_update_linked_decks=True,
+                        remove_removed_new_cards=True,
+                    ),
+                )
+                notices: list[str] = []
+                bg_cbs: list[tuple] = []
+                ctrl2 = ImporterController(
+                    mw=SimpleNamespace(col=col2, state="deckBrowser", reset=lambda: None),
+                    cover_cache=CoverCache(tmp2),
+                    get_settings=lambda: s_auto,
+                    save_settings=lambda _s: None,
+                    get_profile_gen=lambda: 1,
+                    anki_closing=lambda: False,
+                    open_settings=lambda: None,
+                    run_background=lambda fn, ok, fail: bg_cbs.append((ok, fail)),
+                    get_profile_name=lambda: "Main",
+                    imported_store=store2,
+                    notify=lambda msg, _ms: notices.append(msg),
+                )
+
+                class _ImmediateQueryOp:
+                    def __init__(self, *, parent, op, success):
+                        self._op = op
+                        self._success = success
+                        self._failure = lambda _e: None
+
+                    def failure(self, fn):
+                        self._failure = fn
+                        return self
+
+                    def run_in_background(self):
+                        try:
+                            out = self._op(col2)
+                        except Exception as err:
+                            self._failure(err)
+                            return
+                        self._success(out)
+
+                from unittest.mock import patch
+
+                with patch("jiten_suite.importer.update_controller.QueryOp", _ImmediateQueryOp):
+                    ctrl2.maybe_auto_update_decks(
+                        {700: MediaDeck(deck_id=700, media_type=1, original_title="Empty", unique_word_count=12, children_deck_count=1)}
+                    )
+                    self.assertEqual(len(bg_cbs), 1)
+                    # Simulate Jiten returning 0 incoming notes.
+                    bg_cbs[0][0]([])
+
+                # Untouched new note MUST NOT be deleted, link baseline must remain unchanged, and user is notified.
+                self.assertEqual(col2.find_notes(f"did:{did2}"), [nid])
+                self.assertEqual(store2.find_by_anki_deck("Main", did2).jiten_unique_word_count, 10)
+                self.assertTrue(any("downloaded 0 words" in m for m in notices), notices)
+            finally:
+                col2.close()
 
 
 if __name__ == "__main__":

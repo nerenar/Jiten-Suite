@@ -958,9 +958,9 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             on_open_settings=lambda: None,
             on_fetch_decks=lambda _q, done: done(page, None),
             on_fetch_detail=lambda *_a: None,
-            on_count=lambda *_a: None,
-            on_get_cached_count=lambda *_a: None,
-            on_get_cached_detail=lambda *_a: None,
+            on_count=lambda *_a, **_kw: None,
+            on_get_cached_count=lambda *_a, **_kw: None,
+            on_get_cached_detail=lambda *_a, **_kw: None,
             on_load_cover=lambda *_a: None,
             on_import=lambda *_a: None,
             on_save_prefs=lambda *_a: None,
@@ -1401,6 +1401,31 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.assertFalse(dlg.remove_check.isChecked())
         dlg.reject()
 
+        # Failed on_set_notetype (returns False) reverts selection and does not show "saved".
+        dlg_fail = DeckUpdateDialog(
+            None,
+            link=link,
+            jiten_title="Yotsuba",
+            change_label="",
+            has_update_badge=False,
+            authenticated=True,
+            download_prefs=DownloadPreferences(),
+            default_remove_unstudied=False,
+            on_check=lambda _payload, done: done(plan, None),
+            on_apply=lambda *_a: None,
+            on_skip=lambda: None,
+            on_unlink=lambda: (True, ""),
+            on_set_ignore=lambda _v: None,
+            notetypes=[(50, "Custom JP", ["Word", "Def"])],
+            on_set_notetype=lambda _mid, _fmap: False,
+        )
+        self.addCleanup(dlg_fail.close)
+        QApplication.processEvents()
+        dlg_fail._commit_notetype(50, {"Word": "Expression"})
+        self.assertIsNone(dlg_fail._selected_notetype_id)
+        self.assertEqual(dlg_fail._selected_field_map, {})
+        self.assertNotIn("saved", dlg_fail.notetype_hint.text())
+
     def test_settings_enable_deck_updates_toggle_controls_sub_options(self):
         dlg = SettingsDialog(
             parent=None,
@@ -1461,6 +1486,98 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             self.addCleanup(dlg.close)
             QApplication.processEvents()
             self.assertEqual(dlg.status_label.text(), expected)
+
+    def test_multi_deck_update_dialog_shows_rate_limit_status(self):
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.update_ui import UpdateAllDecksDialog, format_rate_limit_error
+        from jiten_suite.importer.updater import DeckUpdatePlan, IncomingNote
+
+        link1 = ImportedDeckLink(anki_deck_id=10, jiten_deck_id=1, anki_deck_name="Deck A", download_payload={"deckId": 1})
+        link2 = ImportedDeckLink(anki_deck_id=20, jiten_deck_id=2, anki_deck_name="Deck B", download_payload={"deckId": 2})
+        link3 = ImportedDeckLink(anki_deck_id=30, jiten_deck_id=3, anki_deck_name="Deck C", download_payload={"deckId": 3})
+        note = IncomingNote(
+            model_name="Lapis",
+            field_names=["Expression"],
+            fields={"Expression": "猫"},
+            tags=[],
+            word="猫",
+            reading="ねこ",
+            id_key="id:1:0",
+        )
+        actionable_plan = DeckUpdatePlan(
+            anki_deck_id=10,
+            anki_deck_name="Deck A",
+            jiten_deck_id=1,
+            to_add=[note],
+        )
+        empty_plan = DeckUpdatePlan(
+            anki_deck_id=10,
+            anki_deck_name="Deck A",
+            jiten_deck_id=1,
+            incoming_total=1,
+            deck_total_notes=1,
+        )
+        rl_min = format_rate_limit_error("run Update all again in ~1 min")
+        rl_daily = format_rate_limit_error("Daily deck limit reached.")
+
+        # Actionable deck + 2 waiting for rate limit: first deck stays selectable and status mentions the waiting ones.
+        dlg = UpdateAllDecksDialog(
+            None,
+            deck_count=3,
+            default_remove_unstudied=False,
+            on_check_all=lambda _p, done: done([(link1, actionable_plan, None), (link2, None, rl_min), (link3, None, rl_min)]),
+            on_apply_all=lambda *_a: None,
+            on_skip_all=lambda: None,
+        )
+        self.addCleanup(dlg.close)
+        QApplication.processEvents()
+        self.assertTrue(dlg.apply_btn.isEnabled())
+        self.assertEqual(dlg.list_widget.item(1).text(), "Deck B  (not checked: Jiten rate limit)")
+        self.assertEqual(dlg.list_widget.item(2).text(), "Deck C  (not checked: Jiten rate limit)")
+        self.assertIn("1 deck selected: 1 new note to add", dlg.status_label.text())
+        self.assertIn("2 not checked due to Jiten's rate limit (run Update all again in ~1 min)", dlg.status_label.text())
+
+        # All decks paused on per-minute rate limit vs daily quota message.
+        dlg_all = UpdateAllDecksDialog(
+            None,
+            deck_count=2,
+            default_remove_unstudied=False,
+            on_check_all=lambda _p, done: done([(link1, None, rl_min), (link2, None, rl_min)]),
+            on_apply_all=lambda *_a: None,
+            on_skip_all=lambda: None,
+        )
+        self.addCleanup(dlg_all.close)
+        QApplication.processEvents()
+        self.assertFalse(dlg_all.apply_btn.isEnabled())
+        self.assertEqual(dlg_all.status_label.text(), "Paused at Jiten's rate limit (run Update all again in ~1 min).")
+
+        dlg_daily = UpdateAllDecksDialog(
+            None,
+            deck_count=2,
+            default_remove_unstudied=False,
+            on_check_all=lambda _p, done: done([(link1, None, rl_daily), (link2, None, rl_daily)]),
+            on_apply_all=lambda *_a: None,
+            on_skip_all=lambda: None,
+        )
+        self.addCleanup(dlg_daily.close)
+        QApplication.processEvents()
+        self.assertEqual(dlg_daily.status_label.text(), "Daily deck limit reached.")
+
+        # Up-to-date deck + 1 rate-limited deck.
+        dlg_uptodate = UpdateAllDecksDialog(
+            None,
+            deck_count=2,
+            default_remove_unstudied=False,
+            on_check_all=lambda _p, done: done([(link1, empty_plan, None), (link2, None, rl_min)]),
+            on_apply_all=lambda *_a: None,
+            on_skip_all=lambda: None,
+        )
+        self.addCleanup(dlg_uptodate.close)
+        QApplication.processEvents()
+        self.assertEqual(
+            dlg_uptodate.status_label.text(),
+            "No updates found in checked decks. 1 deck not checked due to Jiten's rate limit (run Update all again in ~1 min).",
+        )
 
     def test_gear_menu_link_to_jiten_and_importer_focus_for_link(self):
         import tempfile
@@ -1629,6 +1746,71 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.assertEqual(dlg.status_label.text(), "")
         dlg._on_save()
         self.assertEqual(dlg.result_map, {"Word": "Expression", "Meaning": "MainDefinition"})
+
+    def test_study_deck_pager_hidden_and_links_loaded_once_for_25_rows(self):
+        from jiten_suite.client import DeckPage, MediaDeck
+        from jiten_suite.importer.ui import ImporterDialog
+
+        study_decks = [
+            MediaDeck(
+                deck_id=0,
+                study_deck_id=100 + i,
+                study_deck_type=3,
+                media_type=0,
+                original_title=f"Study {i}",
+                unique_word_count=10 + i,
+            )
+            for i in range(25)
+        ]
+        batch_calls = 0
+        per_row_calls = 0
+
+        def get_linked_study_ids() -> set[int]:
+            nonlocal batch_calls
+            batch_calls += 1
+            return {100, 105}
+
+        def get_study_link(_sid: int):
+            nonlocal per_row_calls
+            per_row_calls += 1
+            return None
+
+        def fake_fetch(query, done):
+            if query.get("source") == "study_decks":
+                done(DeckPage(decks=study_decks, total_items=25, offset=0), None)
+            else:
+                done(DeckPage(decks=[MediaDeck(deck_id=1, media_type=1, original_title="Cat")], total_items=25, offset=0), None)
+
+        dlg = ImporterDialog(
+            None,
+            settings=Settings(api_key="ak_test", setup_done=True),
+            on_open_settings=lambda: None,
+            on_fetch_decks=fake_fetch,
+            on_fetch_detail=lambda *_a: None,
+            on_count=lambda *_a, **_kw: None,
+            on_get_cached_count=lambda *_a, **_kw: None,
+            on_get_cached_detail=lambda *_a, **_kw: None,
+            on_load_cover=lambda *_a: None,
+            on_import=lambda *_a, **_kw: None,
+            on_save_prefs=lambda *_a: None,
+            on_get_linked_ids=lambda: set(),
+            on_get_linked_study_ids=get_linked_study_ids,
+            on_get_study_link=get_study_link,
+        )
+        self.addCleanup(dlg.force_close)
+        # Catalog tab keeps pager visible and shows Page 1 / 2 with Next enabled.
+        self.assertFalse(dlg.pager_widget.isHidden())
+        self.assertEqual(dlg.page_label.text(), "Page 1 / 2")
+        self.assertTrue(dlg.next_btn.isEnabled())
+
+        # Switch to Study Decks (25 items returned at once): pager is hidden and link set is loaded once (not 25x).
+        batch_calls = 0
+        per_row_calls = 0
+        dlg._select_source("study_decks")
+        self.assertEqual(dlg.deck_list.count(), 25)
+        self.assertTrue(dlg.pager_widget.isHidden())
+        self.assertEqual(batch_calls, 1)
+        self.assertEqual(per_row_calls, 0)
 
 
 if __name__ == "__main__":

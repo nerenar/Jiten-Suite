@@ -452,25 +452,34 @@ class DeckUpdateController:
             self.host.schedule(UPDATE_CHECK_STARTUP_DELAY_MS, _run_media_startup_check)
 
     def save_update(
-        self, profile: str, before: ImportedDeckLink, after: ImportedDeckLink, result: DeckUpdateResult
-    ) -> None:
+        self,
+        profile: str,
+        before: ImportedDeckLink,
+        after: ImportedDeckLink,
+        result: DeckUpdateResult,
+        *,
+        notify_error: bool = True,
+    ) -> bool:
         if self.host.imported_store is None:
-            return
+            return False
         try:
             self.host.imported_store.update_link(profile, after)
-        except OSError:
-            return
+        except OSError as err:
+            if notify_error and self.host.notify is not None:
+                self.host.notify(f"Deck updated in Anki, but could not save Jiten link state: {err}", 8000)
+            return False
         changed = result.added_note_ids or result.removed_note_ids
         if changed:
             status = self.host.mw.col.undo_status()
             if not status.undo.startswith("Jiten: Update "):
-                return
+                return True
             # Anki merges a multi-deck update into one step.
             if not self.link_changes or self.link_changes[-1].step != status.last_step:
                 self.link_changes.append(
                     _LinkChange(status.last_step, [], changed[0], bool(result.added_note_ids))
                 )
             self.link_changes[-1].links.append((before, after))
+        return True
 
     def _record_applied_update(
         self,
@@ -482,7 +491,8 @@ class DeckUpdateController:
         children_deck_count: int | None,
         imported_at: str,
         download_payload: dict[str, Any] | None = None,
-    ) -> ImportedDeckLink:
+        notify_error: bool = True,
+    ) -> tuple[ImportedDeckLink, bool]:
         updated_link = merge_link_after_update(
             before,
             result,
@@ -491,20 +501,29 @@ class DeckUpdateController:
             imported_at=imported_at,
             download_payload=download_payload,
         )
-        self.save_update(profile, before, updated_link, result)
-        return updated_link
+        if not self.save_update(profile, before, updated_link, result, notify_error=notify_error):
+            return before, False
+        return updated_link, True
 
     def _persist_link_change(
-        self, profile: str, updated: ImportedDeckLink, *, notify_changed: bool = True
-    ) -> ImportedDeckLink:
-        if self.host.imported_store is not None:
-            try:
-                self.host.imported_store.update_link(profile, updated)
-            except OSError:
-                pass
-            if notify_changed and self.host.on_link_updated is not None:
-                self.host.on_link_updated()
-        return updated
+        self,
+        profile: str,
+        before: ImportedDeckLink,
+        updated: ImportedDeckLink,
+        *,
+        notify_changed: bool = True,
+    ) -> tuple[ImportedDeckLink, bool]:
+        if self.host.imported_store is None:
+            return before, False
+        try:
+            self.host.imported_store.update_link(profile, updated)
+        except OSError as err:
+            if self.host.notify is not None:
+                self.host.notify(f"Could not save Jiten deck link changes: {err}", 7000)
+            return before, False
+        if notify_changed and self.host.on_link_updated is not None:
+            self.host.on_link_updated()
+        return updated, True
 
     def _advance_unchanged_baseline(
         self,
@@ -524,7 +543,8 @@ class DeckUpdateController:
             dismissed_unique_word_count=None,
             dismissed_children_count=None,
         )
-        return self._persist_link_change(profile, synced)
+        saved_link, _ok = self._persist_link_change(profile, link, synced)
+        return saved_link
 
     def _dismiss_link_update(
         self,
@@ -544,7 +564,8 @@ class DeckUpdateController:
                 children_deck_count if children_deck_count is not None else link.jiten_children_count
             ),
         )
-        return self._persist_link_change(profile, skipped, notify_changed=notify_changed)
+        saved_link, _ok = self._persist_link_change(profile, link, skipped, notify_changed=notify_changed)
+        return saved_link
 
     def _set_link_notetype(
         self,
@@ -552,23 +573,25 @@ class DeckUpdateController:
         link: ImportedDeckLink,
         notetype_id: int | None,
         field_map: dict[str, str],
-    ) -> ImportedDeckLink:
+    ) -> tuple[ImportedDeckLink, bool]:
         if notetype_id and notetype_id > 0 and field_map:
             updated = replace(link, target_notetype_id=int(notetype_id), field_map=dict(field_map))
-            self.host.save_custom_notetype_map(int(notetype_id), field_map)
         else:
             updated = replace(link, target_notetype_id=None, field_map={})
-        self._persist_link_change(profile, updated, notify_changed=False)
+        saved_link, ok = self._persist_link_change(profile, link, updated, notify_changed=False)
+        if not ok:
+            return link, False
         if notetype_id and notetype_id > 0 and field_map:
+            self.host.save_custom_notetype_map(int(notetype_id), field_map)
             self.host.register_synced_custom_notetype(
-                updated.anki_deck_id,
-                updated.anki_deck_name,
+                saved_link.anki_deck_id,
+                saved_link.anki_deck_name,
                 int(notetype_id),
                 field_map,
             )
         if self.host.on_link_updated is not None:
             self.host.on_link_updated()
-        return updated
+        return saved_link, True
 
     def _prune_stale_attempts(self, sig: UpdateSignature) -> None:
         # Clear older signatures for this deck (e.g. 1 -> 3 -> 2 -> 3) while keeping
@@ -686,6 +709,8 @@ class DeckUpdateController:
             return
 
         if self.host.check_rate_limit("download") is not None:
+            for _link, deck in eligible:
+                self.pending_auto_update[_pending_key(_link, deck)] = deck
             return
         if not self.host.begin_deck_operation():
             return
@@ -695,6 +720,8 @@ class DeckUpdateController:
         account = settings.account_key_id
         remove_unstudied = bool(settings.importer.remove_removed_new_cards)
         updated_decks: list[str] = []
+        skipped_empty_decks: list[str] = []
+        link_save_failed_decks: list[str] = []
         total_added = 0
         total_removed = 0
 
@@ -708,13 +735,33 @@ class DeckUpdateController:
                 self.host.on_link_updated()
             if (total_added > 0 or total_removed > 0) and getattr(self.host.mw, "state", None) == "deckBrowser":
                 self.host.mw.reset()
-            if updated_decks and (total_added > 0 or total_removed > 0) and self.host.notify is not None:
-                parts = _format_update_counts(total_added, total_removed)
-                if len(updated_decks) == 1:
-                    msg = f"Updated {updated_decks[0]}: {', '.join(parts)}."
-                else:
-                    msg = f"Updated {len(updated_decks)} Jiten decks: {', '.join(parts)}."
-                self.host.notify(msg, 6000)
+            if self.host.notify is not None:
+                extra_parts: list[str] = []
+                if skipped_empty_decks:
+                    skip_label = (
+                        skipped_empty_decks[0]
+                        if len(skipped_empty_decks) == 1
+                        else f"{len(skipped_empty_decks)} decks"
+                    )
+                    extra_parts.append(f"Skipped {skip_label} (downloaded 0 words; review in Update from Jiten).")
+                if link_save_failed_decks:
+                    fail_label = (
+                        link_save_failed_decks[0]
+                        if len(link_save_failed_decks) == 1
+                        else f"{len(link_save_failed_decks)} decks"
+                    )
+                    extra_parts.append(f"Could not save Jiten link state for {fail_label}.")
+                if updated_decks and (total_added > 0 or total_removed > 0):
+                    parts = _format_update_counts(total_added, total_removed)
+                    if len(updated_decks) == 1:
+                        msg = f"Updated {updated_decks[0]}: {', '.join(parts)}."
+                    else:
+                        msg = f"Updated {len(updated_decks)} Jiten decks: {', '.join(parts)}."
+                    if extra_parts:
+                        msg += " " + " ".join(extra_parts)
+                    self.host.notify(msg, 8000 if extra_parts else 6000)
+                elif extra_parts:
+                    self.host.notify(" ".join(extra_parts), 8000)
             self.host.flush_pending_settings_refresh()
 
         def still_enabled(current: Settings) -> bool:
@@ -782,7 +829,7 @@ class DeckUpdateController:
                     return
                 allow_removal = remove_unstudied and cur_settings.importer.remove_removed_new_cards
 
-                def apply_one(op_col: Any) -> tuple[DeckUpdatePlan, DeckUpdateResult]:
+                def apply_one(op_col: Any) -> tuple[DeckUpdatePlan, DeckUpdateResult | None]:
                     if op_col is None:
                         raise RuntimeError("Collection closed")
                     plan = plan_deck_update(
@@ -794,10 +841,13 @@ class DeckUpdateController:
                         jiten_unique_word_count=int(deck.unique_word_count or 0),
                         jiten_children_count=0 if link.is_study_deck else int(deck.children_deck_count or 0),
                     )
+                    # Guard against an unexpectedly empty download silently removing all untouched new notes.
+                    if allow_removal and not incoming and plan.to_remove:
+                        return plan, None
                     res = apply_deck_update(op_col, plan, remove_unstudied=allow_removal)
                     return plan, res
 
-                def apply_ok(outcome: tuple[DeckUpdatePlan, DeckUpdateResult]) -> None:
+                def apply_ok(outcome: tuple[DeckUpdatePlan, DeckUpdateResult | None]) -> None:
                     nonlocal total_added, total_removed
                     if gen != self.host.get_profile_gen():
                         return
@@ -805,21 +855,30 @@ class DeckUpdateController:
                         self.host.end_deck_operation()
                         return
                     plan, res = outcome
+                    if res is None:
+                        name = plan.anki_deck_name or deck.title_for(cur_settings.title_language)
+                        skipped_empty_decks.append(name)
+                        step(idx + 1)
+                        return
                     added_n = len(res.added_note_ids)
                     removed_n = len(res.removed_note_ids)
                     total_added += added_n
                     total_removed += removed_n
                     if added_n or removed_n:
                         updated_decks.append(plan.anki_deck_name or deck.title_for(cur_settings.title_language))
-                    self._record_applied_update(
+                    _saved_link, saved_ok = self._record_applied_update(
                         profile,
                         link,
                         res,
                         unique_word_count=max(0, int(deck.unique_word_count or 0)),
                         children_deck_count=0 if link.is_study_deck else max(0, int(deck.children_deck_count or 0)),
                         imported_at=utc_now_iso(),
+                        notify_error=False,
                     )
-                    self._prune_stale_attempts(sig)
+                    if saved_ok:
+                        self._prune_stale_attempts(sig)
+                    else:
+                        link_save_failed_decks.append(plan.anki_deck_name or deck.title_for(cur_settings.title_language))
                     step(idx + 1)
 
                 def apply_fail(err: Exception) -> None:
@@ -848,6 +907,8 @@ class DeckUpdateController:
                 if isinstance(err, JitenError) and err.kind in ("rate_limited", "network", "server"):
                     self.auto_update_attempted.discard(sig)
                     if err.kind == "rate_limited":
+                        for rem_link, rem_deck in eligible[idx:]:
+                            self.pending_auto_update[_pending_key(rem_link, rem_deck)] = rem_deck
                         finish()
                         return
                 step(idx + 1)
@@ -1081,7 +1142,7 @@ class DeckUpdateController:
                 if gen != self.host.get_profile_gen() or self.host.anki_closing():
                     return
                 self.host.end_deck_operation()
-                latest_link_box[0] = self._record_applied_update(
+                saved_link, saved_ok = self._record_applied_update(
                     profile,
                     latest_link_box[0],
                     result,
@@ -1090,10 +1151,11 @@ class DeckUpdateController:
                     imported_at=utc_now_iso(),
                     download_payload=payload,
                 )
-                if self.host.on_link_updated is not None:
+                latest_link_box[0] = saved_link
+                if saved_ok and self.host.on_link_updated is not None:
                     self.host.on_link_updated()
                 self.host.mw.reset()
-                if self.host.notify is not None:
+                if saved_ok and self.host.notify is not None:
                     self.host.notify(result.summary(plan.anki_deck_name), 5500)
                 done(result, None)
                 self.host.flush_pending_settings_refresh()
@@ -1120,15 +1182,19 @@ class DeckUpdateController:
         def on_set_ignore(ignored: bool) -> None:
             if self.host.imported_store is None or self.host.anki_closing():
                 return
-            latest_link_box[0] = self._persist_link_change(
+            saved_link, _ok = self._persist_link_change(
                 profile,
+                latest_link_box[0],
                 replace(latest_link_box[0], ignore_updates=bool(ignored)),
             )
+            latest_link_box[0] = saved_link
 
-        def on_set_notetype(notetype_id: int | None, field_map: dict[str, str]) -> None:
+        def on_set_notetype(notetype_id: int | None, field_map: dict[str, str]) -> bool:
             if self.host.imported_store is None or self.host.anki_closing():
-                return
-            latest_link_box[0] = self._set_link_notetype(profile, latest_link_box[0], notetype_id, field_map)
+                return False
+            saved_link, ok = self._set_link_notetype(profile, latest_link_box[0], notetype_id, field_map)
+            latest_link_box[0] = saved_link
+            return ok
 
         def on_unlink() -> tuple[bool, str]:
             ok, message = self.host.unlink_link(latest_link_box[0])
@@ -1267,13 +1333,22 @@ class DeckUpdateController:
                     if gen != self.host.get_profile_gen() or self.host.anki_closing() or _is_dialog_closed():
                         return
                     self.host.record_rate_error("download", cur_settings.account_key_id, err)
-                    results_acc.append((link, None, str(err)))
                     # Stop early on rate limit instead of hammering remaining decks.
                     if isinstance(err, JitenError) and err.kind == "rate_limited":
+                        err_text = str(err).strip()
+                        if "daily" in err_text.lower() or (err.retry_after is not None and err.retry_after > 120):
+                            hint = err_text
+                        elif err.retry_after is not None and 0 < err.retry_after < 45:
+                            hint = f"run Update all again in ~{int(err.retry_after)}s"
+                        else:
+                            hint = "run Update all again in ~1 min"
+                        marker = format_rate_limit_error(hint)
+                        results_acc.append((link, None, marker))
                         for rem_link, _rem_deck in pairs[idx + 1 :]:
-                            results_acc.append((rem_link, None, "Skipped due to rate limit"))
+                            results_acc.append((rem_link, None, marker))
                         done(results_acc)
                         return
+                    results_acc.append((link, None, str(err)))
                     step(idx + 1)
 
                 self.host.run_background(fetch_one, fetch_ok, fetch_fail)
@@ -1328,28 +1403,42 @@ class DeckUpdateController:
                     now_iso = utc_now_iso()
                     total_added = 0
                     total_removed = 0
+                    saved_any = False
+                    link_save_failed: list[str] = []
                     for link, plan, res in applied:
                         total_added += len(res.added_note_ids)
                         total_removed += len(res.removed_note_ids)
-                        self._record_applied_update(
+                        _saved_link, saved_ok = self._record_applied_update(
                             profile,
                             link,
                             res,
                             unique_word_count=plan.jiten_unique_word_count,
                             children_deck_count=plan.jiten_children_count,
                             imported_at=now_iso,
+                            notify_error=False,
                         )
-                    if self.host.on_link_updated is not None:
+                        if saved_ok:
+                            saved_any = True
+                        else:
+                            link_save_failed.append(plan.anki_deck_name or link.anki_deck_name or "deck")
+                    if saved_any and self.host.on_link_updated is not None:
                         self.host.on_link_updated()
                     self.host.mw.reset()
                     parts = _format_update_counts(total_added, total_removed)
                     deck_word = "deck" if len(applied) == 1 else "decks"
                     summary = f"Updated {len(applied)} {deck_word}: {', '.join(parts) if parts else 'no changes'}."
+                    if link_save_failed:
+                        fail_label = (
+                            link_save_failed[0]
+                            if len(link_save_failed) == 1
+                            else f"{len(link_save_failed)} decks"
+                        )
+                        summary += f" Could not save Jiten link state for {fail_label}."
                     if errors:
                         first_name, first_err = errors[0]
                         summary += f" ({len(errors)} failed: {first_name}: {first_err})"
                     if self.host.notify is not None:
-                        self.host.notify(summary, 5500)
+                        self.host.notify(summary, 8000 if link_save_failed else 5500)
                     done(summary, None)
                 elif errors:
                     first_name, first_err = errors[0]
@@ -1381,7 +1470,7 @@ class DeckUpdateController:
             if self.host.on_link_updated is not None:
                 self.host.on_link_updated()
 
-        from .update_ui import UpdateAllDecksDialog
+        from .update_ui import UpdateAllDecksDialog, format_rate_limit_error
 
         dialog = UpdateAllDecksDialog(
             self.host.mw,

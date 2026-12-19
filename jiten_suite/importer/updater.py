@@ -719,6 +719,14 @@ def apply_deck_update(
             "Could not find a matching note type in Anki for the new cards. "
             "Import the deck once via Jiten Import first."
         )
+    if plan.to_add and model is not None and plan.field_map:
+        model_fields = list(col.models.field_names(model))
+        _cleaned_map, is_complete = validate_saved_field_map(plan.field_map, model_fields)
+        if not is_complete:
+            raise RuntimeError(
+                "One or more mapped fields on this custom note type were renamed or deleted in Anki. "
+                "Open Update from Jiten and click Map fields to update the mapping."
+            )
 
     # Re-verify untouched New card guardrails immediately before deleting (no race with reviews/moves/edits).
     verified_remove_notes: list[RemovableNote] = []
@@ -869,9 +877,12 @@ def import_custom_notes_into_collection(
     if not isinstance(model, dict):
         raise RuntimeError("The selected custom note type no longer exists in Anki.")
     model_fields = list(col.models.field_names(model))
-    cleaned_map = clean_field_map_for_notetype(field_map, model_fields)
-    if not field_map_has_word(cleaned_map):
-        raise RuntimeError("Map at least one field to Word before importing into this custom note type.")
+    cleaned_map, is_complete = validate_saved_field_map(field_map, model_fields)
+    if not is_complete:
+        raise RuntimeError(
+            "One or more mapped fields on this custom note type are missing or no Word field is mapped. "
+            "Click Map fields to update the mapping before importing."
+        )
 
     leaf = _clean_deck_segment(target_deck_name) or "Jiten Deck"
     parent = normalize_parent_deck(parent_deck)

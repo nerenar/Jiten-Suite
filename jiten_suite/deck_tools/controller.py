@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
 import time
 from typing import Any, Callable
 
@@ -31,11 +33,22 @@ from .suspend import (
     collect_new_deck_cards,
     collect_resolved_word_keys,
     count_tagged_suspended,
+    count_unsuspend_all_status,
     match_known_cards,
     revert_suspend_batch,
     unsuspend_all_tagged,
 )
 from .ui import ReorderFrequencyDialog, SuspendKnownDialog
+
+
+@dataclass
+class _SuspendUndoEntry:
+    step: int
+    profile: str
+    kind: str  # "suspend" or "revert"
+    card_ids: list[int]
+    batch_id: int = 0
+    undone: bool = False
 
 
 class DeckToolsController:
@@ -56,6 +69,7 @@ class DeckToolsController:
         on_update_linked_deck: Callable[[int], None] | None = None,
         on_link_anki_deck: Callable[[int], None] | None = None,
         has_cached_update: Callable[[int], bool] | None = None,
+        on_status_changed: Callable[[], None] | None = None,
     ):
         self.mw = mw
         self.store = store
@@ -71,6 +85,7 @@ class DeckToolsController:
         self.on_update_linked_deck = on_update_linked_deck
         self.on_link_anki_deck = on_link_anki_deck
         self.has_cached_update = has_cached_update
+        self.on_status_changed = on_status_changed
 
         self._dialog: SuspendKnownDialog | None = None
         self._reorder_dialog: ReorderFrequencyDialog | None = None
@@ -79,6 +94,7 @@ class DeckToolsController:
         self._custom_lists_key: str = ""
         self._custom_lists_no_plus_key: str = ""
         self._last_session_batch_id: int | None = None
+        self._undo_entries: deque[_SuspendUndoEntry] = deque(maxlen=20)
 
     def on_profile_open(self) -> None:
         self._close_dialog()
@@ -87,6 +103,7 @@ class DeckToolsController:
         self._custom_lists_key = ""
         self._custom_lists_no_plus_key = ""
         self._last_session_batch_id = None
+        self._undo_entries.clear()
 
     def on_profile_close(self) -> None:
         self._close_dialog()
@@ -95,6 +112,7 @@ class DeckToolsController:
         self._custom_lists_key = ""
         self._custom_lists_no_plus_key = ""
         self._last_session_batch_id = None
+        self._undo_entries.clear()
 
     def on_settings_saved(self, previous: Settings, settings: Settings) -> None:
         if previous.account_key_id != settings.account_key_id:
@@ -161,12 +179,16 @@ class DeckToolsController:
         return self.store.list_suspend_batches(self.get_profile_name(), limit=10)
 
     def tagged_counts(self) -> tuple[int, int]:
-        return count_tagged_suspended(getattr(self.mw, "col", None))
+        return count_tagged_suspended(getattr(self.mw, "col", None), self.store, self.get_profile_name())
 
     def suspend_status_info(self) -> tuple[str, bool, bool]:
         """Returns (summary_text, can_undo_last, can_unsuspend_all) for Settings -> Deck Tools."""
         batches = self.list_batches()
-        susp_cards, tagged_notes = self.tagged_counts()
+        susp_cards, tagged_notes, untracked_cards = count_unsuspend_all_status(
+            getattr(self.mw, "col", None),
+            self.store,
+            self.get_profile_name(),
+        )
         parts: list[str] = []
         if batches and self._last_session_batch_id is not None and int(batches[0]["batch_id"]) == self._last_session_batch_id:
             latest = batches[0]
@@ -179,6 +201,11 @@ class DeckToolsController:
         elif tagged_notes > 0:
             n_noun = "note" if tagged_notes == 1 else "notes"
             parts.append(f"{tagged_notes:,} {n_noun} with leftover Jiten suspend tags.")
+        if untracked_cards > 0:
+            u_noun = "card" if untracked_cards == 1 else "cards"
+            parts.append(
+                f"{untracked_cards:,} tagged {u_noun} without local Jiten history (check tag:jiten::suspended in Browser)."
+            )
         return (" ".join(parts), bool(batches), bool(susp_cards > 0 or tagged_notes > 0))
 
     def open_suspend_dialog(self, *, deck_id: int | None = None, auto_scan: bool = False) -> None:
@@ -266,8 +293,14 @@ class DeckToolsController:
             done(False, problem)
             return
 
+        profile = self.get_profile_name()
         note_word_ids = (
-            self.imported_store.note_word_ids_map(self.get_profile_name())
+            self.imported_store.note_word_ids_map(profile)
+            if self.imported_store is not None
+            else None
+        )
+        deck_field_maps = (
+            self.imported_store.deck_field_maps(profile, col)
             if self.imported_store is not None
             else None
         )
@@ -278,6 +311,7 @@ class DeckToolsController:
             self.store,
             include_subdecks=include_subdecks,
             note_word_ids=note_word_ids,
+            deck_field_maps=deck_field_maps,
         )
         if scan.total_new_cards == 0 or not scan.candidates:
             empty_plan = SuspendPlan(
@@ -319,25 +353,128 @@ class DeckToolsController:
 
         self.run_background(work, ok, fail)
 
+    def _remember_undo(
+        self,
+        col: Any,
+        profile: str,
+        kind: str,
+        card_ids: list[int],
+        *,
+        batch_id: int = 0,
+    ) -> None:
+        if not card_ids or not hasattr(col, "undo_status"):
+            return
+        try:
+            status = col.undo_status()
+            if status.undo.startswith("Jiten: "):
+                self._undo_entries.append(
+                    _SuspendUndoEntry(
+                        step=int(status.last_step),
+                        profile=profile,
+                        kind=kind,
+                        card_ids=list(card_ids),
+                        batch_id=int(batch_id),
+                    )
+                )
+        except Exception:
+            pass
+
+    def _notify_status_changed(self) -> None:
+        if self.on_status_changed is not None:
+            try:
+                self.on_status_changed()
+            except Exception:
+                pass
+
     def _apply_plan(self, plan: SuspendPlan, add_tag: bool) -> SuspendApplyResult:
         col = getattr(self.mw, "col", None)
         if col is None or self.anki_closing():
             return SuspendApplyResult(batch_id=0, suspended_count=0, skipped_count=0, tag_added="")
-        res = apply_suspend_plan(col, self.store, self.get_profile_name(), plan, add_tag=add_tag)
+        profile = self.get_profile_name()
+        res = apply_suspend_plan(col, self.store, profile, plan, add_tag=add_tag)
         if res.suspended_count > 0:
             if res.batch_id > 0:
                 self._last_session_batch_id = int(res.batch_id)
+                self._remember_undo(col, profile, "suspend", res.suspended_card_ids, batch_id=res.batch_id)
             try:
                 self.mw.reset()
             except Exception:
                 pass
+            self._notify_status_changed()
         return res
+
+    def on_undo(self, out: Any) -> None:
+        op = str(getattr(out, "operation", "") or "")
+        counter = int(getattr(out, "counter", -1))
+        if op == "Jiten: Suspend known cards":
+            target_kind = "suspend"
+        elif op in ("Jiten: Revert suspended cards", "Jiten: Unsuspend all jiten::suspended cards"):
+            target_kind = "revert"
+        else:
+            return
+        changed = False
+        for entry in self._undo_entries:
+            if entry.step != counter or entry.undone or entry.kind != target_kind:
+                continue
+            if entry.kind == "suspend":
+                if entry.batch_id > 0:
+                    self.store.delete_suspend_batch(entry.profile, entry.batch_id)
+                    if self._last_session_batch_id == entry.batch_id:
+                        self._last_session_batch_id = None
+                self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+            else:
+                self.store.add_tracked_suspended_cards(entry.profile, entry.card_ids)
+            entry.undone = True
+            changed = True
+        if changed:
+            self._notify_status_changed()
+
+    def on_operation_did_execute(self, changes: Any) -> None:
+        if not (getattr(changes, "card", False) or getattr(changes, "note", False)):
+            return
+        if not any(e.undone for e in self._undo_entries):
+            return
+        col = getattr(self.mw, "col", None)
+        if col is None or not hasattr(col, "undo_status"):
+            return
+        status = col.undo_status()
+        if status.undo == "Jiten: Suspend known cards":
+            redo_kind = "suspend"
+        elif status.undo in ("Jiten: Revert suspended cards", "Jiten: Unsuspend all jiten::suspended cards"):
+            redo_kind = "revert"
+        else:
+            redo_kind = ""
+        changed = False
+        if redo_kind:
+            expected_queue = -1 if redo_kind == "suspend" else 0
+            for entry in self._undo_entries:
+                if not entry.undone or entry.kind != redo_kind or not entry.card_ids:
+                    continue
+                queue = col.db.scalar("select queue from cards where id=?", entry.card_ids[0])
+                if queue == expected_queue:
+                    if redo_kind == "suspend":
+                        self.store.add_tracked_suspended_cards(entry.profile, entry.card_ids)
+                    else:
+                        self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+                    entry.undone = False
+                    entry.step = int(status.last_step)
+                    changed = True
+        if not status.redo:
+            self._undo_entries = deque(
+                (e for e in self._undo_entries if not e.undone),
+                maxlen=self._undo_entries.maxlen,
+            )
+        if changed:
+            self._notify_status_changed()
 
     def _revert_batch(self, batch_id: int) -> RevertResult:
         col = getattr(self.mw, "col", None)
         if col is None or self.anki_closing():
             return RevertResult(unsuspended_count=0, skipped_count=0, deck_name="")
-        res = revert_suspend_batch(col, self.store, self.get_profile_name(), batch_id)
+        profile = self.get_profile_name()
+        res = revert_suspend_batch(col, self.store, profile, batch_id)
+        if res.restored_card_ids:
+            self._remember_undo(col, profile, "revert", res.restored_card_ids)
         if self._last_session_batch_id == int(batch_id):
             self._last_session_batch_id = None
         if res.unsuspended_count > 0 or res.tags_removed > 0:
@@ -345,29 +482,40 @@ class DeckToolsController:
                 self.mw.reset()
             except Exception:
                 pass
+            self._notify_status_changed()
         return res
 
     def _unsuspend_all(self) -> RevertResult:
         col = getattr(self.mw, "col", None)
         if col is None or self.anki_closing():
             return RevertResult(unsuspended_count=0, skipped_count=0, deck_name="", tags_removed=0)
-        res = unsuspend_all_tagged(col, self.store, self.get_profile_name())
+        profile = self.get_profile_name()
+        res = unsuspend_all_tagged(col, self.store, profile)
+        if res.restored_card_ids:
+            self._remember_undo(col, profile, "revert", res.restored_card_ids)
         self._last_session_batch_id = None
         if res.unsuspended_count > 0 or res.tags_removed > 0:
             try:
                 self.mw.reset()
             except Exception:
                 pass
+            self._notify_status_changed()
         return res
 
     def unsuspend_all_from_settings(self) -> str:
         res = self._unsuspend_all()
+        extra = ""
+        if res.skipped_count > 0:
+            s_noun = "card" if res.skipped_count == 1 else "cards"
+            extra = f" Left {res.skipped_count:,} tagged {s_noun} without local Jiten history suspended."
         if res.unsuspended_count > 0:
             noun = "card" if res.unsuspended_count == 1 else "cards"
-            return f"Restored {res.unsuspended_count:,} {noun} suspended by Jiten Deck Tools."
+            return f"Restored {res.unsuspended_count:,} {noun} suspended by Jiten Deck Tools.{extra}"
         if res.tags_removed > 0:
             noun = "note" if res.tags_removed == 1 else "notes"
-            return f"Cleared leftover Jiten suspend tags from {res.tags_removed:,} {noun}."
+            return f"Cleared leftover Jiten suspend tags from {res.tags_removed:,} {noun}.{extra}"
+        if extra:
+            return extra.strip()
         return "No cards suspended by Jiten Deck Tools."
 
     def revert_latest_from_settings(self) -> str:
@@ -498,11 +646,11 @@ class DeckToolsController:
             done(False, problem)
             return
 
-        deck_field_maps: dict[tuple[int, int], dict[str, str]] = {}
-        if self.imported_store is not None:
-            for link in self.imported_store.live_links(self.get_profile_name(), col):
-                if link.has_custom_notetype and link.target_notetype_id:
-                    deck_field_maps[(int(link.anki_deck_id), int(link.target_notetype_id))] = dict(link.field_map)
+        deck_field_maps = (
+            self.imported_store.deck_field_maps(self.get_profile_name(), col)
+            if self.imported_store is not None
+            else {}
+        )
 
         deck_name, candidates = collect_reposition_candidates(
             col,

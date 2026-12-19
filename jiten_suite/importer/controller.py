@@ -148,8 +148,8 @@ class ImporterController:
             return
         if not settings.importer.enable_deck_updates:
             self._updater.on_updates_disabled(previous.importer.enable_deck_updates)
-            return
-        self._updater.on_settings_updated(previous, settings)
+        else:
+            self._updater.on_settings_updated(previous, settings)
         if self._saving_from_dialog:
             return
         relevant_changed = (
@@ -606,6 +606,7 @@ class ImporterController:
                     result.sync_status = reg.status
                     result.sync_message = reg.message
                 recorded_link: ImportedDeckLink | None = None
+                link_save_error: OSError | None = None
                 should_record_media = bool(link_media_deck and result.primary_deck_id)
                 should_record_study = bool(
                     not link_media_deck and study_deck_id is not None and int(study_deck_id) > 0 and result.primary_deck_id
@@ -675,12 +676,18 @@ class ImporterController:
                             )
                         try:
                             self.imported_store.record(profile, recorded_link)
-                        except OSError:
-                            pass
+                        except OSError as err:
+                            link_save_error = err
+                            recorded_link = None
                 if recorded_link is not None and self.on_deck_imported is not None:
                     self.on_deck_imported(recorded_link)
                 self.mw.reset()
-                if self._dialog is None and self.notify is not None:
+                if link_save_error is not None and self.notify is not None:
+                    self.notify(
+                        f"Deck imported into Anki, but could not save Jiten link: {link_save_error}",
+                        8000,
+                    )
+                elif self._dialog is None and self.notify is not None:
                     self.notify(result.summary(), 5000)
                 on_done(result, None)
                 self.flush_pending_settings_refresh()
@@ -815,6 +822,16 @@ class ImporterController:
                 ids.add(link.parent_jiten_deck_id)
         return ids
 
+    def _get_linked_study_ids(self) -> set[int]:
+        col = getattr(self.mw, "col", None)
+        if col is None or self.imported_store is None or self.get_profile_name is None:
+            return set()
+        return {
+            int(link.study_deck_id)
+            for link in self.imported_store.live_links(self.get_profile_name(), col)
+            if link.is_study_deck and (link.study_deck_id or 0) > 0
+        }
+
     def unlink_link(self, link: ImportedDeckLink) -> tuple[bool, str]:
         if link.is_study_deck:
             return self._unlink_anki_deck(link.anki_deck_id)
@@ -941,6 +958,7 @@ class ImporterController:
             on_get_study_link=self._get_link_for_study_deck,
             on_open_update=self._open_update_from_importer,
             on_get_linked_ids=self._get_linked_jiten_ids,
+            on_get_linked_study_ids=self._get_linked_study_ids,
             on_list_notetypes=self.list_anki_notetypes,
             on_save_notetype_map=self.save_custom_notetype_map,
             on_notify=self.notify,

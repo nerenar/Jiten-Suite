@@ -248,7 +248,7 @@ class SuspendKnownDialog(QDialog):
         self._revert_menu.clear()
         batches = self._get_batches()
         susp_cards, tagged_notes = self._get_tagged_counts() if self._get_tagged_counts is not None else (0, 0)
-        has_tagged = tagged_notes > 0 and self._on_unsuspend_all is not None
+        has_tagged = (susp_cards > 0 or tagged_notes > 0) and self._on_unsuspend_all is not None
         if not batches and not has_tagged:
             self.revert_btn.setEnabled(False)
             self.revert_btn.setToolTip("No previous suspensions to undo.")
@@ -442,12 +442,22 @@ class SuspendKnownDialog(QDialog):
         self.preview_list.clear()
         self.apply_btn.setText("Suspend cards")
         self.apply_btn.setEnabled(False)
+        extra = ""
+        if result.skipped_count > 0:
+            s_noun = "card" if result.skipped_count == 1 else "cards"
+            extra = f" Left {result.skipped_count:,} tagged {s_noun} without local Jiten history suspended."
         if result.unsuspended_count > 0:
             r_noun = "card" if result.unsuspended_count == 1 else "cards"
-            self.status_label.setText(f"Restored {result.unsuspended_count:,} {r_noun} suspended by Jiten Deck Tools.")
+            self.status_label.setText(
+                f"Restored {result.unsuspended_count:,} {r_noun} suspended by Jiten Deck Tools.{extra}"
+            )
         elif result.tags_removed > 0:
             n_noun = "note" if result.tags_removed == 1 else "notes"
-            self.status_label.setText(f"Cleared leftover Jiten suspend tags from {result.tags_removed:,} {n_noun}.")
+            self.status_label.setText(
+                f"Cleared leftover Jiten suspend tags from {result.tags_removed:,} {n_noun}.{extra}"
+            )
+        elif extra:
+            self.status_label.setText(extra.strip())
         else:
             self.status_label.setText("No cards suspended by Jiten Deck Tools.")
 

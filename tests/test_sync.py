@@ -1205,6 +1205,78 @@ class SyncTests(unittest.TestCase):
             addon._sync_dirty = orig_dirty
             addon._runner = orig_runner
 
+    def test_sync_dirty_gen_preserves_pending_highlight_when_answered_mid_sync(self):
+        from jiten_suite import addon
+        from jiten_suite.sync.sync import PushResult
+
+        orig_dirty = addon._sync_dirty
+        orig_gen = addon._sync_dirty_gen
+        orig_auto = addon._auto
+        orig_mw = addon._mw
+        orig_runner = addon._runner
+        try:
+            addon._auto = None
+            addon._runner = None
+            addon._mw = type("_Mw", (), {"pm": type("_Pm", (), {"name": "Main"})(), "col": None, "toolbar": None})()
+            addon._sync_dirty = True
+            addon._sync_dirty_gen = 5
+
+            # Older sync scanned at gen=5; user answers another card mid-upload -> gen becomes 6.
+            addon._sync_dirty_gen = 6
+            addon._on_finished(PushResult(ok=True, automatic=True, profile_name="Main", scan_dirty_gen=5))
+            self.assertTrue(addon._sync_dirty)
+
+            # Next sync scans at gen=6 and finishes -> clears _sync_dirty.
+            addon._on_finished(PushResult(ok=True, automatic=True, profile_name="Main", scan_dirty_gen=6))
+            self.assertFalse(addon._sync_dirty)
+        finally:
+            addon._sync_dirty = orig_dirty
+            addon._sync_dirty_gen = orig_gen
+            addon._auto = orig_auto
+            addon._mw = orig_mw
+            addon._runner = orig_runner
+
+    def test_auto_sync_toast_waits_for_anki_sync_toast_grace_window(self):
+        import time as _time
+        from unittest.mock import patch
+        from jiten_suite import addon
+
+        orig_last = addon._last_anki_sync_finished
+        orig_gen = addon._profile_gen
+        shown: list[tuple[str, int]] = []
+        scheduled: list[tuple[int, object]] = []
+        try:
+            addon._profile_gen = 3
+            addon._last_anki_sync_finished = 100.0
+            with (
+                patch.object(addon.time, "monotonic", return_value=100.3),
+                patch.object(addon, "_tip", side_effect=lambda t, p: shown.append((t, p))),
+                patch.object(addon, "_schedule", side_effect=lambda ms, fn: scheduled.append((ms, fn))),
+            ):
+                addon._tip_after_anki_sync("Sent 2 cards to Jiten.", 5000)
+                self.assertEqual(shown, [])
+                self.assertEqual(len(scheduled), 1)
+                self.assertGreaterEqual(scheduled[0][0], 1600)
+                self.assertLessEqual(scheduled[0][0], 1800)
+                # Fires when timer elapses on same profile.
+                scheduled[0][1]()
+                self.assertEqual(shown, [("Sent 2 cards to Jiten.", 5000)])
+
+            # After the grace window passes, toast shows immediately without scheduling.
+            shown.clear()
+            scheduled.clear()
+            with (
+                patch.object(addon.time, "monotonic", return_value=103.0),
+                patch.object(addon, "_tip", side_effect=lambda t, p: shown.append((t, p))),
+                patch.object(addon, "_schedule", side_effect=lambda ms, fn: scheduled.append((ms, fn))),
+            ):
+                addon._tip_after_anki_sync("Sent 2 cards to Jiten.", 5000)
+                self.assertEqual(scheduled, [])
+                self.assertEqual(shown, [("Sent 2 cards to Jiten.", 5000)])
+        finally:
+            addon._last_anki_sync_finished = orig_last
+            addon._profile_gen = orig_gen
+
 
 if __name__ == "__main__":
     unittest.main()

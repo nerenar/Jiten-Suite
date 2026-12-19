@@ -61,6 +61,27 @@ class SnapshotStore:
                 " tag_added text not null,"
                 " card_ids text not null)"
             )
+            db.execute(
+                "create table if not exists suspended_cards ("
+                " profile text not null,"
+                " card_id integer not null,"
+                " primary key (profile, card_id))"
+            )
+            # Backfill pre-upgrade suspend_batches into suspended_cards so evicting older batches never drops IDs.
+            existing_batches = db.execute("select profile, card_ids from suspend_batches").fetchall()
+            backfill_rows: list[tuple[str, int]] = []
+            for prof, raw_ids in existing_batches:
+                try:
+                    for cid in json.loads(raw_ids):
+                        if int(cid) > 0:
+                            backfill_rows.append((str(prof), int(cid)))
+                except (TypeError, ValueError):
+                    continue
+            if backfill_rows:
+                db.executemany(
+                    "insert or ignore into suspended_cards (profile, card_id) values (?, ?)",
+                    backfill_rows,
+                )
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=30)
@@ -184,12 +205,30 @@ class SnapshotStore:
                 (profile, float(created_at), int(deck_id), str(deck_name), str(tag_added), json.dumps(clean_ids)),
             )
             batch_id = int(cur.lastrowid or 0)
+            if clean_ids:
+                db.executemany(
+                    "insert or ignore into suspended_cards (profile, card_id) values (?, ?)",
+                    [(profile, cid) for cid in clean_ids],
+                )
             old_rows = db.execute(
-                "select batch_id from suspend_batches where profile = ? order by batch_id desc limit -1 offset ?",
+                "select batch_id, card_ids from suspend_batches where profile = ? order by batch_id desc limit -1 offset ?",
                 (profile, max(1, int(keep))),
             ).fetchall()
             if old_rows:
-                db.executemany("delete from suspend_batches where batch_id = ?", old_rows)
+                evicted_ids: list[tuple[str, int]] = []
+                for _bid, raw_ids in old_rows:
+                    try:
+                        for cid in json.loads(raw_ids):
+                            if int(cid) > 0:
+                                evicted_ids.append((profile, int(cid)))
+                    except (TypeError, ValueError):
+                        continue
+                if evicted_ids:
+                    db.executemany(
+                        "insert or ignore into suspended_cards (profile, card_id) values (?, ?)",
+                        evicted_ids,
+                    )
+                db.executemany("delete from suspend_batches where batch_id = ?", [(r[0],) for r in old_rows])
         return batch_id
 
     @staticmethod
@@ -232,6 +271,51 @@ class SnapshotStore:
                 "delete from suspend_batches where profile = ? and batch_id = ?",
                 (profile, int(batch_id)),
             )
+
+    def list_tracked_suspended_cards(self, profile: str) -> set[int]:
+        """Returns all card IDs recorded as suspended by Jiten (independent of the 20-batch cap)."""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "select card_id from suspended_cards where profile = ?",
+                (profile,),
+            ).fetchall()
+            tracked = {int(r[0]) for r in rows if int(r[0]) > 0}
+            batch_rows = db.execute(
+                "select card_ids from suspend_batches where profile = ?",
+                (profile,),
+            ).fetchall()
+        for (raw_ids,) in batch_rows:
+            try:
+                for cid in json.loads(raw_ids):
+                    if int(cid) > 0:
+                        tracked.add(int(cid))
+            except (TypeError, ValueError):
+                continue
+        return tracked
+
+    def add_tracked_suspended_cards(self, profile: str, card_ids: list[int]) -> None:
+        clean_ids = sorted({int(c) for c in card_ids if int(c) > 0})
+        if not clean_ids:
+            return
+        with closing(self._connect()) as db, db:
+            db.executemany(
+                "insert or ignore into suspended_cards (profile, card_id) values (?, ?)",
+                [(profile, cid) for cid in clean_ids],
+            )
+
+    def remove_tracked_suspended_cards(self, profile: str, card_ids: list[int]) -> None:
+        clean_ids = sorted({int(c) for c in card_ids if int(c) > 0})
+        if not clean_ids:
+            return
+        with closing(self._connect()) as db, db:
+            db.executemany(
+                "delete from suspended_cards where profile = ? and card_id = ?",
+                [(profile, cid) for cid in clean_ids],
+            )
+
+    def clear_tracked_suspended_cards(self, profile: str) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute("delete from suspended_cards where profile = ?", (profile,))
 
 
 def profile_key(profile_name: str, base_url: str, jiten_user_id: str) -> str:

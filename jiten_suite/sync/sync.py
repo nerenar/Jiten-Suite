@@ -82,6 +82,7 @@ class PushResult:
     key_id: str = ""
     profile_name: str = ""
     finished_at: str = ""
+    scan_dirty_gen: int | None = None
 
     def summary(self) -> str:
         if not self.ok:
@@ -138,6 +139,7 @@ class SyncRunner:
         confirm: Callable[[preview.Preview, Callable[[], None], Callable[[], None]], None] | None = None,
         get_session_token: Callable[[], Any] = lambda: None,
         get_note_word_ids: Callable[[str], dict[int, tuple[int, int]]] | None = None,
+        get_dirty_gen: Callable[[], int] | None = None,
     ):
         self.executor = executor
         self.store = store
@@ -149,6 +151,7 @@ class SyncRunner:
         self.confirm = confirm
         self.get_session_token = get_session_token
         self.get_note_word_ids = get_note_word_ids
+        self.get_dirty_gen = get_dirty_gen
         self.active_credentials: tuple[str, str] | None = None
         self.running = False
 
@@ -271,6 +274,8 @@ class _Push:
             accounts = self.r.store.get_meta(self._account_key())
             accounts[self.settings.account_key_id] = {"id": user.id, "username": user.username}
             self.r.store.set_meta(self._account_key(), accounts)
+        if self.r.get_dirty_gen is not None:
+            self.result.scan_dirty_gen = self.r.get_dirty_gen()
         self._run(self._scan, self._after_scan, with_collection=True,
                   label=self._label("Jiten: looking for changed cards…"))
 

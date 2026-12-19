@@ -604,6 +604,7 @@ class ImporterDialog(QDialog):
         on_get_study_link: Callable[[int], Any] | None = None,
         on_open_update: Callable[[Any, MediaDeck | None], None] | None = None,
         on_get_linked_ids: Callable[[], set[int]] | None = None,
+        on_get_linked_study_ids: Callable[[], set[int]] | None = None,
         on_list_notetypes: Callable[[], list[tuple[int, str, list[str]]]] | None = None,
         on_save_notetype_map: Callable[[int, dict[str, str]], None] | None = None,
         on_notify: Callable[[str, int], None] | None = None,
@@ -629,6 +630,7 @@ class ImporterDialog(QDialog):
         self.on_get_study_link = on_get_study_link
         self.on_open_update = on_open_update
         self.on_get_linked_ids = on_get_linked_ids
+        self.on_get_linked_study_ids = on_get_linked_study_ids
         self.on_list_notetypes = on_list_notetypes
         self.on_save_notetype_map = on_save_notetype_map
         self.on_notify = on_notify
@@ -889,7 +891,9 @@ class ImporterDialog(QDialog):
         self.list_status_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
         layout.addWidget(self.list_status_label)
 
-        pager = QHBoxLayout()
+        self.pager_widget = QWidget()
+        pager = QHBoxLayout(self.pager_widget)
+        pager.setContentsMargins(0, 0, 0, 0)
         pager.setSpacing(6)
         self.prev_btn = QPushButton("Prev")
         self.prev_btn.setAutoDefault(False)
@@ -903,7 +907,7 @@ class ImporterDialog(QDialog):
         self.next_btn.setAutoDefault(False)
         self.next_btn.clicked.connect(self._next_page)
         pager.addWidget(self.next_btn)
-        layout.addLayout(pager)
+        layout.addWidget(self.pager_widget)
         return panel
 
     def _build_right_pane(self) -> QWidget:
@@ -1305,6 +1309,7 @@ class ImporterDialog(QDialog):
         self.media_combo.setVisible(not is_study)
         self.sort_combo.setVisible(not is_study)
         self.sort_dir_btn.setVisible(not is_study)
+        self.pager_widget.setVisible(not is_study)
         self.search_edit.setPlaceholderText("Filter Study Decks…" if is_study else "Search Jiten titles…")
 
     def _apply_settings_to_ui(self) -> None:
@@ -1513,6 +1518,7 @@ class ImporterDialog(QDialog):
         show_cov = self._has_key()
         title_lang = self._effective_title_language()
         linked_ids = self.on_get_linked_ids() if self.on_get_linked_ids is not None else set()
+        linked_study_ids = self.on_get_linked_study_ids() if self.on_get_linked_study_ids is not None else None
         selected_row = -1
         for idx, deck in enumerate(self._decks):
             item = QListWidgetItem()
@@ -1520,7 +1526,7 @@ class ImporterDialog(QDialog):
                 deck,
                 title_language=title_lang,
                 show_coverage=show_cov,
-                in_anki=self._is_deck_in_anki(deck, linked_ids),
+                in_anki=self._is_deck_in_anki(deck, linked_ids, linked_study_ids),
             )
             item.setSizeHint(QSize(0, 74 if show_cov else 64))
             item.setData(_USER_ROLE, deck.deck_id)
@@ -1580,6 +1586,13 @@ class ImporterDialog(QDialog):
         self.on_load_cover(cover_name, loaded)
 
     def _update_pager(self) -> None:
+        if self._source == "study_decks":
+            self.pager_widget.setVisible(False)
+            self.page_label.setText("Page 1 / 1")
+            self.prev_btn.setEnabled(False)
+            self.next_btn.setEnabled(False)
+            return
+        self.pager_widget.setVisible(True)
         current_page = (self._offset // self._page_size) + 1
         total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
         self.page_label.setText(f"Page {current_page} / {total_pages}")
@@ -2244,19 +2257,31 @@ class ImporterDialog(QDialog):
             can_use = key not in AUTH_ONLY_SOURCES or self._has_key()
             btn.setEnabled(not self._busy_import and can_use)
 
-    def _is_deck_in_anki(self, deck: MediaDeck, linked_ids: set[int]) -> bool:
+    def _is_deck_in_anki(
+        self,
+        deck: MediaDeck,
+        linked_ids: set[int],
+        linked_study_ids: set[int] | None = None,
+    ) -> bool:
         if deck.study_deck_id is None or deck.study_deck_type == STUDY_DECK_TYPE_MEDIA:
             return deck.deck_id in linked_ids
+        if linked_study_ids is not None:
+            return deck.study_deck_id in linked_study_ids
         return self.on_get_study_link is not None and self.on_get_study_link(deck.study_deck_id) is not None
 
     def _refresh_in_anki_badges(self) -> None:
-        if self.on_get_linked_ids is None and self.on_get_study_link is None:
+        if (
+            self.on_get_linked_ids is None
+            and self.on_get_linked_study_ids is None
+            and self.on_get_study_link is None
+        ):
             return
         linked_ids = self.on_get_linked_ids() if self.on_get_linked_ids is not None else set()
+        linked_study_ids = self.on_get_linked_study_ids() if self.on_get_linked_study_ids is not None else None
         for deck in self._decks:
             widget = self._row_widgets.get(deck.deck_id)
             if widget is not None:
-                widget.set_in_anki(self._is_deck_in_anki(deck, linked_ids))
+                widget.set_in_anki(self._is_deck_in_anki(deck, linked_ids, linked_study_ids))
 
     def _link_clicked(self) -> None:
         if self._busy_import or self._selected_target is None:

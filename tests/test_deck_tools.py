@@ -451,6 +451,236 @@ class DeckToolsControllerTests(unittest.TestCase):
         self.assertEqual(rres.repositioned_count, 0)
         self.assertEqual(rres.skipped_count, 1)
 
+    def test_unsuspend_all_protects_siblings_without_history_and_tracks_beyond_20_batches(self):
+        from jiten_suite.deck_tools.suspend import SuspendMatch, SuspendPlan
+
+        did = int(self.col.decks.id("Japanese"))
+
+        # 1. Missing local history + manually suspended sibling: neither card is blindly unsuspended and tag is kept.
+        m = self.col.models.new("TwoCardNoHist")
+        for fname in ("Word", "Reading"):
+            self.col.models.add_field(m, self.col.models.new_field(fname))
+        for tname, q, a in (("Rec", "{{Word}}", "{{Reading}}"), ("Prod", "{{Reading}}", "{{Word}}")):
+            t = self.col.models.new_template(tname)
+            t["qfmt"], t["afmt"] = q, a
+            self.col.models.add_template(m, t)
+        self.col.models.add(m)
+        m = self.col.models.by_name("TwoCardNoHist")
+
+        note_untracked = self.col.new_note(m)
+        note_untracked["Word"] = "猫"
+        note_untracked["Reading"] = "ねこ"
+        note_untracked.add_tag(SUSPEND_TAG)
+        self.col.add_note(note_untracked, did)
+        c1, c2 = sorted(note_untracked.cards(), key=lambda c: c.ord)
+        self.col.sched.suspend_cards([int(c1.id), int(c2.id)])
+
+        # Preview count and action agree: 0 confirmed cards, 0 safe-to-untag notes, 2 skipped untracked.
+        self.assertEqual(count_tagged_suspended(self.col, self.store, "User 1"), (0, 0))
+        res_untracked = unsuspend_all_tagged(self.col, self.store, "User 1")
+        self.assertEqual(res_untracked.unsuspended_count, 0)
+        self.assertEqual(res_untracked.tags_removed, 0)
+        self.assertEqual(res_untracked.skipped_count, 2)
+        self.assertEqual(self.col.get_card(int(c1.id)).queue, -1)
+        self.assertEqual(self.col.get_card(int(c2.id)).queue, -1)
+        self.assertIn(SUSPEND_TAG, self.col.get_note(int(note_untracked.id)).tags)
+
+        # 2. 21 separate batches exceed the 20-batch undo cap -> all 21 cards stay tracked and recoverable.
+        basic = self.col.models.by_name("Basic")
+        batch_cids: list[int] = []
+        batch_nids: list[int] = []
+        for i in range(21):
+            n = self.col.new_note(basic)
+            n["Front"] = f"語{i}"
+            n["Back"] = f"def{i}"
+            self.col.add_note(n, did)
+            cid = int(n.cards()[0].id)
+            batch_cids.append(cid)
+            batch_nids.append(int(n.id))
+            plan = SuspendPlan(
+                deck_id=did,
+                deck_name="Japanese",
+                total_new_cards=1,
+                japanese_new_cards=1,
+                unresolved_cards=0,
+                matches=[
+                    SuspendMatch(
+                        card_id=cid,
+                        note_id=int(n.id),
+                        word=f"語{i}",
+                        reading="",
+                        category="mastered",
+                        word_id=1000 + i,
+                        reading_index=0,
+                    )
+                ],
+                counts_by_category={"mastered": 1},
+            )
+            apply_suspend_plan(self.col, self.store, "User 1", plan, add_tag=True)
+            if i == 19:
+                # Simulate pre-upgrade DB: clear suspended_cards right before batch 21 evicts batch 1.
+                self.store.clear_tracked_suspended_cards("User 1")
+
+        # Batch list stays capped at 20, while tracked suspended cards keep all 21 (including evicted batch 1).
+        self.assertEqual(len(self.store.list_suspend_batches("User 1", limit=50)), 20)
+        self.assertEqual(count_tagged_suspended(self.col, self.store, "User 1"), (21, 21))
+
+        # Controller undo restores tracked cards if the user presses Ctrl+Z after Unsuspend all.
+        from types import SimpleNamespace
+        from jiten_suite.deck_tools.controller import DeckToolsController
+
+        status_refreshes = [0]
+        dt_ctrl = DeckToolsController(
+            mw=SimpleNamespace(col=self.col, reset=lambda: None),
+            store=self.store,
+            get_settings=lambda: self.settings,
+            save_settings=lambda _s: None,
+            get_profile_name=lambda: "User 1",
+            get_profile_gen=lambda: 1,
+            anki_closing=lambda: False,
+            open_settings=lambda: None,
+            notify=lambda *_a: None,
+            run_background=lambda *_a: None,
+            on_status_changed=lambda: status_refreshes.__setitem__(0, status_refreshes[0] + 1),
+        )
+        rev_all = dt_ctrl._unsuspend_all()
+        self.assertEqual(status_refreshes[0], 1)
+        self.assertEqual(rev_all.unsuspended_count, 21)
+        self.assertEqual(rev_all.tags_removed, 21)
+        self.assertEqual(rev_all.skipped_count, 2)  # Untracked sibling note remains untouched!
+        for cid in batch_cids:
+            self.assertEqual(self.col.get_card(cid).queue, 0)
+        for nid in batch_nids:
+            self.assertNotIn(SUSPEND_TAG, self.col.get_note(nid).tags)
+        self.assertIn(SUSPEND_TAG, self.col.get_note(int(note_untracked.id)).tags)
+        # Settings status still explains the 2 untracked tagged cards.
+        summary_text, _can_undo, _can_all = dt_ctrl.suspend_status_info()
+        self.assertIn("2 tagged cards without local Jiten history", summary_text)
+
+        # Pressing Ctrl+Z in Anki re-suspends the 21 cards AND restores their local Jiten tracking!
+        undo_out = self.col.undo()
+        dt_ctrl.on_undo(undo_out)
+        self.assertEqual(status_refreshes[0], 2)
+        self.assertEqual(count_tagged_suspended(self.col, self.store, "User 1"), (21, 21))
+
+        # 3. Suspend -> Ctrl+Z -> manual suspend -> Unsuspend All must NOT unsuspend the manually suspended card.
+        n_man = self.col.new_note(basic)
+        n_man["Front"] = "犬"
+        n_man["Back"] = "dog"
+        self.col.add_note(n_man, did)
+        cid_man = int(n_man.cards()[0].id)
+        plan_man = SuspendPlan(
+            deck_id=did,
+            deck_name="Japanese",
+            total_new_cards=1,
+            japanese_new_cards=1,
+            unresolved_cards=0,
+            matches=[
+                SuspendMatch(
+                    card_id=cid_man,
+                    note_id=int(n_man.id),
+                    word="犬",
+                    reading="",
+                    category="mastered",
+                    word_id=2001,
+                    reading_index=0,
+                )
+            ],
+            counts_by_category={"mastered": 1},
+        )
+        dt_ctrl._apply_plan(plan_man, add_tag=True)
+        self.assertEqual(self.col.get_card(cid_man).queue, -1)
+        # Undo Jiten's suspend (clears tag, batch, and tracked ID), then Redo restores tracking!
+        undo_susp = self.col.undo()
+        dt_ctrl.on_undo(undo_susp)
+        self.assertNotIn(SUSPEND_TAG, self.col.get_note(int(n_man.id)).tags)
+        self.assertNotIn(cid_man, self.store.list_tracked_suspended_cards("User 1"))
+        redo_susp = self.col.redo()
+        dt_ctrl.on_operation_did_execute(redo_susp.changes)
+        self.assertEqual(status_refreshes[0], 5)
+        self.assertIn(cid_man, self.store.list_tracked_suspended_cards("User 1"))
+        # Undo again, then user manually suspends the card -> Unsuspend All must leave it suspended.
+        dt_ctrl.on_undo(self.col.undo())
+        self.assertNotIn(SUSPEND_TAG, self.col.get_note(int(n_man.id)).tags)
+        self.col.sched.suspend_cards([cid_man])
+        # Even if cid_man were still tracked in DB without tag, Unsuspend All MUST leave it suspended.
+        self.store.add_tracked_suspended_cards("User 1", [cid_man])
+        dt_ctrl._unsuspend_all()
+        self.assertEqual(self.col.get_card(cid_man).queue, -1)
+
+    def test_suspend_and_card_info_use_linked_field_map_when_sync_is_off(self):
+        from types import SimpleNamespace
+        from jiten_suite.card_info.controller import CardInfoController
+
+        basic = self.col.models.by_name("Basic")
+        mid = int(basic["id"])
+        rev_did = int(self.col.decks.id("ReversedCustom"))
+        other_did = int(self.col.decks.id("NormalBasic"))
+
+        n_rev = self.col.new_note(basic)
+        n_rev["Front"] = "cat"
+        n_rev["Back"] = "猫"
+        self.col.add_note(n_rev, rev_did)
+
+        n_norm = self.col.new_note(basic)
+        n_norm["Front"] = "犬"
+        n_norm["Back"] = "dog"
+        self.col.add_note(n_norm, other_did)
+
+        no_sync = Settings(sync_enabled=False, decks=[])
+        sub_did = int(self.col.decks.id("ReversedCustom::Chapter 1"))
+        n_sub = self.col.new_note(basic)
+        n_sub["Front"] = "bird"
+        n_sub["Back"] = "鳥"
+        self.col.add_note(n_sub, sub_did)
+
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+
+        with tempfile.TemporaryDirectory() as link_tmp:
+            imp_store = ImportedDeckStore(link_tmp)
+            imp_store.record(
+                "User 1",
+                ImportedDeckLink(
+                    anki_deck_id=rev_did,
+                    jiten_deck_id=50,
+                    anki_deck_name="ReversedCustom",
+                    target_notetype_id=mid,
+                    field_map={"Front": "MainDefinition", "Back": "Expression"},
+                ),
+            )
+            deck_maps = imp_store.deck_field_maps("User 1", self.col)
+
+        note_ids = {int(n_rev.id): (202, 0)}
+
+        # Suspend Known extracts 猫 & subdeck 鳥 (not #202/english) for the reversed deck, and 犬 for unrelated Basic.
+        scan_rev = collect_new_deck_cards(
+            self.col, rev_did, no_sync, self.store, note_word_ids=note_ids, deck_field_maps=deck_maps
+        )
+        self.assertEqual([(c.word, c.word_id) for c in scan_rev.candidates], [("猫", 202), ("鳥", None)])
+        scan_norm = collect_new_deck_cards(
+            self.col, other_did, no_sync, self.store, note_word_ids=note_ids, deck_field_maps=deck_maps
+        )
+        self.assertEqual([c.word for c in scan_norm.candidates], ["犬"])
+
+        # Card Info extracts 猫 (parent) and 鳥 (subdeck) for the reversed deck, and 犬 for unrelated Basic.
+        ci = CardInfoController(
+            mw=SimpleNamespace(col=self.col),
+            store=self.store,
+            get_settings=lambda: no_sync,
+            get_profile_gen=lambda: 1,
+            anki_closing=lambda: False,
+            notify=lambda *_a: None,
+            run_background=lambda *_a: None,
+            get_note_word_ids=lambda: note_ids,
+            get_deck_field_maps=lambda: deck_maps,
+        )
+        emb_rev, word_rev, _r1, _p1, _s1 = ci._extract_from_note(self.col, n_rev, rev_did, no_sync)
+        self.assertEqual((emb_rev, word_rev), ((202, 0), "猫"))
+        _emb_sub, word_sub, _rs, _ps, _ss = ci._extract_from_note(self.col, n_sub, sub_did, no_sync)
+        self.assertEqual(word_sub, "鳥")
+        _emb_norm, word_norm, _r2, _p2, _s2 = ci._extract_from_note(self.col, n_norm, other_did, no_sync)
+        self.assertEqual(word_norm, "犬")
+
 
 if __name__ == "__main__":
     unittest.main()

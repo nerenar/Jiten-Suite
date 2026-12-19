@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..settings import NoteTypeMapping
+
 # Populated fields Jiten exports in .apkg notes (upstream Jiten DeckDownloadService.cs).
 JITEN_APKG_FIELDS: tuple[tuple[str, str], ...] = (
     ("", "(Leave blank)"),
@@ -100,6 +102,24 @@ def sync_fields_from_field_map(field_map: dict[str, str] | None) -> tuple[str, s
     if reading_field:
         return word_field, reading_field, False
     return word_field, "", True
+
+
+def note_type_mapping_from_field_map(
+    mid: int,
+    field_map: dict[str, str] | None,
+) -> NoteTypeMapping | None:
+    wf, rf, pw = sync_fields_from_field_map(field_map)
+    if not wf:
+        return None
+    return NoteTypeMapping(
+        mid=int(mid),
+        name="",
+        word_field=wf,
+        reading_field=rf,
+        template_ord=0,
+        template_name="",
+        parse_words=pw,
+    )
 
 
 def describe_field_map(notetype_name: str, field_map: dict[str, str] | None) -> str:

@@ -176,19 +176,9 @@ def collect_reposition_candidates(
         if mapping is None:
             fmap = (deck_field_maps or {}).get((int(did), mid_i))
             if fmap:
-                from ..importer.field_map import sync_fields_from_field_map
+                from ..importer.field_map import note_type_mapping_from_field_map
 
-                wf, rf, pw = sync_fields_from_field_map(fmap)
-                if wf:
-                    mapping = NoteTypeMapping(
-                        mid=mid_i,
-                        name="",
-                        word_field=wf,
-                        reading_field=rf,
-                        template_ord=0,
-                        template_name="",
-                        parse_words=pw,
-                    )
+                mapping = note_type_mapping_from_field_map(mid_i, fmap)
         word, reading, _parse = extract_word_and_reading(field_names_cache[mid_i], fields, mapping=mapping)
         tmpl_label = ""
         if nid_counts.get(int(nid), 0) > 1:

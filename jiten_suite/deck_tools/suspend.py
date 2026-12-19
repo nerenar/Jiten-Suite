@@ -8,6 +8,7 @@ from typing import Any
 
 from ..anki_helpers import find_sync_mapping, iter_chunks, safe_deck_and_child_ids
 from ..card_info.extract import extract_jiten_word_id, extract_word_and_reading
+from ..importer.field_map import note_type_mapping_from_field_map
 from ..settings import Settings
 from ..sync.snapshot import SnapshotStore
 
@@ -144,6 +145,7 @@ class SuspendApplyResult:
     suspended_count: int
     skipped_count: int
     tag_added: str
+    suspended_card_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -152,6 +154,7 @@ class RevertResult:
     skipped_count: int
     deck_name: str
     tags_removed: int = 0
+    restored_card_ids: list[int] = field(default_factory=list)
 
 
 class WordLookup:
@@ -164,10 +167,12 @@ class WordLookup:
         store: SnapshotStore | None,
         now: float,
         note_word_ids: dict[int, tuple[int, int]] | None = None,
+        deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
     ):
         self.col = col
         self.settings = settings
         self._note_word_ids: dict[int, tuple[int, int]] = dict(note_word_ids) if note_word_ids else {}
+        self._deck_field_maps: dict[tuple[int, int], dict[str, str]] = dict(deck_field_maps) if deck_field_maps else {}
         self._fields: dict[int, list[str]] = {}
         self._children: dict[int, set[int]] = {}
         self._missing: dict[bool, set[tuple[str, str]]] = {False: set(), True: set()}
@@ -190,6 +195,8 @@ class WordLookup:
             self._fields[mid] = self.col.models.field_names(model) if model else []
         fields = str(raw_flds or "").split("\x1f")
         _, mapping = find_sync_mapping(self.col, did, mid, self.settings, deck_children_cache=self._children)
+        if mapping is None and self._deck_field_maps:
+            mapping = note_type_mapping_from_field_map(mid, self._deck_field_maps.get((int(did), int(mid))))
         word, reading, parse = extract_word_and_reading(self._fields[mid], fields, mapping=mapping)
         hit = extract_jiten_word_id(fields)
         if hit is None and note_id > 0:
@@ -215,6 +222,7 @@ def collect_new_deck_cards(
     include_subdecks: bool = True,
     now: float | None = None,
     note_word_ids: dict[int, tuple[int, int]] | None = None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
 ) -> DeckNewScan:
     """Scans all unreviewed new cards (queue == 0, type == 0) in a deck on the main thread."""
     ts = time.time() if now is None else now
@@ -232,7 +240,14 @@ def collect_new_deck_cards(
         *deck_ids,
     )
 
-    lookup = WordLookup(col, settings, store, ts, note_word_ids=note_word_ids)
+    lookup = WordLookup(
+        col,
+        settings,
+        store,
+        ts,
+        note_word_ids=note_word_ids,
+        deck_field_maps=deck_field_maps,
+    )
     candidates: list[NewCardCandidate] = []
     for cid, nid, did, mid, raw_flds in rows:
         word, reading, parse_words, hit = lookup.extract(int(did), int(mid), raw_flds, note_id=int(nid))
@@ -377,6 +392,7 @@ def apply_suspend_plan(
         suspended_count=len(live_cids),
         skipped_count=skipped,
         tag_added=tag_used,
+        suspended_card_ids=list(live_cids),
     )
 
 
@@ -427,21 +443,16 @@ def revert_suspend_batch(
 
             if tag_added and all_nids:
                 # Only keep the Jiten suspend tag on notes that still have a suspended card
-                # tracked by another Jiten suspend batch (never because of manually suspended siblings).
-                other_batch_cids = sorted({
-                    int(c)
-                    for b in store.list_suspend_batches(profile, limit=200)
-                    if int(b["batch_id"]) != int(batch_id)
-                    for c in b.get("card_ids", [])
-                    if int(c) > 0
-                })
+                # tracked by Jiten (never because of manually suspended siblings).
+                reverted_set = {int(c) for c in cids if int(c) > 0}
+                other_tracked_cids = sorted(store.list_tracked_suspended_cards(profile) - reverted_set)
                 still_jiten_susp: set[int] = set()
-                for chunk in iter_chunks(other_batch_cids):
+                for chunk in iter_chunks(other_tracked_cids):
                     cid_placeholders = ",".join("?" for _ in chunk)
                     still_jiten_susp.update(
                         int(r[0])
                         for r in col.db.all(
-                            f"select distinct nid from cards where id in ({cid_placeholders}) and queue = -1",
+                            f"select distinct nid from cards where id in ({cid_placeholders}) and queue = -1 and type = 0",
                             *chunk,
                         )
                     )
@@ -460,18 +471,96 @@ def revert_suspend_batch(
                 col.merge_undo_entries(undo_pos)
 
     store.delete_suspend_batch(profile, batch_id)
+    store.remove_tracked_suspended_cards(profile, cids)
     return RevertResult(
         unsuspended_count=len(live_cids),
         skipped_count=skipped,
         deck_name=deck_name,
         tags_removed=tags_removed,
+        restored_card_ids=list(live_cids),
     )
 
 
-def count_tagged_suspended(col: Any) -> tuple[int, int]:
-    """Returns (suspended_new_cards, tagged_notes) for notes carrying jiten::suspended."""
+def _collect_unsuspend_all_targets(
+    col: Any,
+    store: SnapshotStore,
+    profile: str,
+) -> tuple[list[int], list[int], int]:
+    """Returns (confirmed_card_ids, nids_safe_to_untag, untracked_suspended_card_count).
+
+    Only exact cards recorded as suspended by Jiten are selected for unsuspension so manually
+    suspended sibling cards are never touched, even when local history is missing or >20 batches old.
+    """
+    if col is None:
+        return [], [], 0
+    try:
+        tagged_nids = sorted({int(x) for x in col.find_notes(f'tag:"{SUSPEND_TAG}"')})
+    except Exception:
+        tagged_nids = []
+    if not tagged_nids:
+        return [], [], 0
+
+    tagged_nid_set = set(tagged_nids)
+    tracked_cids = store.list_tracked_suspended_cards(profile)
+    confirmed_cids: list[int] = []
+    confirmed_nids: set[int] = set()
+    for chunk in iter_chunks(sorted(tracked_cids)):
+        placeholders = ",".join("?" for _ in chunk)
+        for cid_raw, nid_raw in col.db.all(
+            f"select id, nid from cards where id in ({placeholders}) and queue = -1 and type = 0",
+            *chunk,
+        ):
+            nid_i = int(nid_raw)
+            if nid_i in tagged_nid_set:
+                confirmed_cids.append(int(cid_raw))
+                confirmed_nids.add(nid_i)
+
+    confirmed_set = set(confirmed_cids)
+    untracked_susp_by_nid: dict[int, int] = {}
+    for chunk in iter_chunks(tagged_nids):
+        placeholders = ",".join("?" for _ in chunk)
+        for cid_raw, nid_raw in col.db.all(
+            f"select id, nid from cards where nid in ({placeholders}) and queue = -1 and type = 0",
+            *chunk,
+        ):
+            cid_i = int(cid_raw)
+            nid_i = int(nid_raw)
+            if cid_i not in confirmed_set:
+                untracked_susp_by_nid[nid_i] = untracked_susp_by_nid.get(nid_i, 0) + 1
+
+    # Notes where we have a confirmed Jiten card (or no suspended new cards left) are safe to untag.
+    # Notes that only have untracked suspended new cards keep the tag so the user can review them.
+    clean_tag_nids: list[int] = []
+    untracked_cards = 0
+    for nid in tagged_nids:
+        if nid in confirmed_nids or nid not in untracked_susp_by_nid:
+            clean_tag_nids.append(nid)
+        else:
+            untracked_cards += untracked_susp_by_nid[nid]
+    return confirmed_cids, clean_tag_nids, untracked_cards
+
+
+def count_unsuspend_all_status(
+    col: Any,
+    store: SnapshotStore,
+    profile: str,
+) -> tuple[int, int, int]:
+    """Returns (confirmed_suspended_cards, safe_to_untag_notes, untracked_tagged_cards)."""
+    confirmed_cids, clean_tag_nids, untracked_cards = _collect_unsuspend_all_targets(col, store, profile)
+    return len(confirmed_cids), len(clean_tag_nids), untracked_cards
+
+
+def count_tagged_suspended(
+    col: Any,
+    store: SnapshotStore | None = None,
+    profile: str = "",
+) -> tuple[int, int]:
+    """Returns (suspended_new_cards, notes_to_untag) eligible for Unsuspend all."""
     if col is None:
         return 0, 0
+    if store is not None and profile:
+        confirmed_cids, clean_tag_nids, _untracked = _collect_unsuspend_all_targets(col, store, profile)
+        return len(confirmed_cids), len(clean_tag_nids)
     try:
         nids = [int(x) for x in col.find_notes(f'tag:"{SUSPEND_TAG}"')]
     except Exception:
@@ -492,77 +581,44 @@ def count_tagged_suspended(col: Any) -> tuple[int, int]:
 
 
 def unsuspend_all_tagged(col: Any, store: SnapshotStore, profile: str) -> RevertResult:
-    """Unsuspend new cards on tagged notes and remove the tag.
-
-    If any saved batch still matches cards, only restore cards recorded in those batches.
-    """
+    """Unsuspends confirmed Jiten-suspended new cards and removes safe jiten::suspended tags."""
     if col is None:
         return RevertResult(unsuspended_count=0, skipped_count=0, deck_name="", tags_removed=0)
-    try:
-        nids = sorted({int(x) for x in col.find_notes(f'tag:"{SUSPEND_TAG}"')})
-    except Exception:
-        nids = []
-    if not nids:
-        for b in store.list_suspend_batches(profile, limit=50):
-            store.delete_suspend_batch(profile, int(b["batch_id"]))
-        return RevertResult(unsuspended_count=0, skipped_count=0, deck_name="", tags_removed=0)
 
-    batches = store.list_suspend_batches(profile, limit=200)
-    batch_cids = sorted({int(c) for b in batches for c in b.get("card_ids", []) if int(c) > 0})
-    recorded_cids_by_nid: dict[int, set[int]] = {}
-    for chunk in iter_chunks(batch_cids):
-        placeholders = ",".join("?" for _ in chunk)
-        for cid_raw, nid_raw in col.db.all(
-            f"select id, nid from cards where id in ({placeholders})",
-            *chunk,
-        ):
-            recorded_cids_by_nid.setdefault(int(nid_raw), set()).add(int(cid_raw))
+    live_cids, clean_tag_nids, untracked_cards = _collect_unsuspend_all_targets(col, store, profile)
+    if live_cids or clean_tag_nids:
+        undo_pos = (
+            col.add_custom_undo_entry("Jiten: Unsuspend all jiten::suspended cards")
+            if hasattr(col, "add_custom_undo_entry")
+            else None
+        )
+        try:
+            if live_cids:
+                if hasattr(col.sched, "unsuspend_cards"):
+                    col.sched.unsuspend_cards(live_cids)
+                else:
+                    col.sched.unsuspendCards(live_cids)
 
-    live_cids: list[int] = []
-    has_batch_history = bool(recorded_cids_by_nid)
-    for chunk in iter_chunks(nids):
-        placeholders = ",".join("?" for _ in chunk)
-        for cid_raw, nid_raw in col.db.all(
-            f"select id, nid from cards where nid in ({placeholders}) and queue = -1 and type = 0",
-            *chunk,
-        ):
-            cid_i = int(cid_raw)
-            nid_i = int(nid_raw)
-            recorded = recorded_cids_by_nid.get(nid_i)
-            # When batch history exists, only restore exact card(s) Jiten suspended so manually suspended siblings stay untouched.
-            if (recorded is not None and cid_i in recorded) or (not has_batch_history and recorded is None):
-                live_cids.append(cid_i)
+            if clean_tag_nids:
+                if hasattr(col.tags, "bulk_remove"):
+                    col.tags.bulk_remove(clean_tag_nids, SUSPEND_TAG)
+                else:
+                    for nid in clean_tag_nids:
+                        note = col.get_note(nid)
+                        note.remove_tag(SUSPEND_TAG)
+                        col.update_note(note)
+        finally:
+            if undo_pos is not None and hasattr(col, "merge_undo_entries"):
+                col.merge_undo_entries(undo_pos)
 
-    undo_pos = (
-        col.add_custom_undo_entry("Jiten: Unsuspend all jiten::suspended cards")
-        if hasattr(col, "add_custom_undo_entry")
-        else None
-    )
-    try:
-        if live_cids:
-            if hasattr(col.sched, "unsuspend_cards"):
-                col.sched.unsuspend_cards(live_cids)
-            else:
-                col.sched.unsuspendCards(live_cids)
-
-        # Strip even if already unsuspended manually.
-        if hasattr(col.tags, "bulk_remove"):
-            col.tags.bulk_remove(nids, SUSPEND_TAG)
-        else:
-            for nid in nids:
-                note = col.get_note(nid)
-                note.remove_tag(SUSPEND_TAG)
-                col.update_note(note)
-    finally:
-        if undo_pos is not None and hasattr(col, "merge_undo_entries"):
-            col.merge_undo_entries(undo_pos)
-
-    for b in store.list_suspend_batches(profile, limit=50):
+    for b in store.list_suspend_batches(profile, limit=200):
         store.delete_suspend_batch(profile, int(b["batch_id"]))
+    store.clear_tracked_suspended_cards(profile)
 
     return RevertResult(
         unsuspended_count=len(live_cids),
-        skipped_count=0,
+        skipped_count=untracked_cards,
         deck_name="all decks",
-        tags_removed=len(nids),
+        tags_removed=len(clean_tag_nids),
+        restored_card_ids=list(live_cids),
     )

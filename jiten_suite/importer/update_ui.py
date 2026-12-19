@@ -166,7 +166,7 @@ class DeckUpdateDialog(QDialog):
         coverage_enabled: bool = True,
         notetypes: list[tuple[int, str, list[str]]] | None = None,
         saved_notetype_maps: dict[str, dict[str, str]] | None = None,
-        on_set_notetype: Callable[[int | None, dict[str, str]], None] | None = None,
+        on_set_notetype: Callable[[int | None, dict[str, str]], bool | None] | None = None,
     ):
         super().__init__(parent)
         self._link = link
@@ -435,13 +435,16 @@ class DeckUpdateDialog(QDialog):
             self._updating_notetype_ui = False
 
     def _commit_notetype(self, mid: int | None, field_map: dict[str, str]) -> None:
+        new_map = dict(field_map) if (mid is not None and field_map) else {}
+        if self._on_set_notetype is not None:
+            if self._on_set_notetype(mid, dict(new_map)) is False:
+                self._revert_notetype_combo()
+                return
         self._selected_notetype_id = mid
-        self._selected_field_map = dict(field_map) if (mid is not None and field_map) else {}
+        self._selected_field_map = new_map
         if mid is not None and self._selected_field_map:
             self._saved_notetype_maps[str(mid)] = dict(self._selected_field_map)
         self._sync_notetype_controls(just_saved=True)
-        if self._on_set_notetype is not None:
-            self._on_set_notetype(self._selected_notetype_id, dict(self._selected_field_map))
         self._plans_by_preset.clear()
         needs_recheck = self._plan is None or bool(self._plan.to_add) or self._plan.missing_custom_notetype
         if needs_recheck and self._active_payload is not None and not self._busy:
@@ -761,6 +764,19 @@ class DeckUpdateDialog(QDialog):
         self._on_apply(self._plan, remove_unstudied, self._active_payload, done)
 
 
+_RATE_LIMIT_PREFIX = "rate_limit:"
+
+
+def format_rate_limit_error(hint: str = "") -> str:
+    return f"{_RATE_LIMIT_PREFIX}{(hint or '').strip()}"
+
+
+def _rate_limit_hint(err: str | None) -> str | None:
+    if err is not None and err.startswith(_RATE_LIMIT_PREFIX):
+        return err[len(_RATE_LIMIT_PREFIX) :].strip()
+    return None
+
+
 class UpdateAllDecksDialog(QDialog):
     """Single preview dialog for checking and updating multiple linked Jiten decks at once."""
 
@@ -792,6 +808,9 @@ class UpdateAllDecksDialog(QDialog):
         self._on_apply_all = on_apply_all
         self._on_skip_all = on_skip_all
         self._plans_by_deck: dict[int, tuple[ImportedDeckLink, DeckUpdatePlan]] = {}
+        self._failed_count = 0
+        self._rate_limited_count = 0
+        self._rate_limit_hint_text = ""
         self._busy = False
         self._closed = False
 
@@ -908,11 +927,20 @@ class UpdateAllDecksDialog(QDialog):
 
         actionable = 0
         failed = 0
+        rate_limited = 0
+        rate_limit_hint = ""
         include_rem = bool(self.remove_check.isChecked())
         for link, plan, err in results:
             name = link.anki_deck_name or f"Jiten Deck #{link.jiten_deck_id}"
             item = QListWidgetItem()
-            if err is not None:
+            rl_hint = _rate_limit_hint(err)
+            if rl_hint is not None:
+                item.setText(f"{name}  (not checked: Jiten rate limit)")
+                item.setFlags(item.flags() & ~_ITEM_IS_ENABLED)
+                rate_limited += 1
+                if rl_hint and not rate_limit_hint:
+                    rate_limit_hint = rl_hint
+            elif err is not None:
                 item.setText(f"{name}  (failed: {err})")
                 item.setFlags(item.flags() & ~_ITEM_IS_ENABLED)
                 failed += 1
@@ -928,15 +956,40 @@ class UpdateAllDecksDialog(QDialog):
                 actionable += 1
             self.list_widget.addItem(item)
 
+        self._failed_count = failed
+        self._rate_limited_count = rate_limited
+        self._rate_limit_hint_text = rate_limit_hint
+
         self.list_widget.blockSignals(False)
         if actionable == 0:
-            if failed == 0:
+            if failed == 0 and rate_limited == 0:
                 self.status_label.setText("All decks are up to date.")
-            elif failed >= len(results):
-                self.status_label.setText("Couldn't check any decks for updates.")
+            elif rate_limited == 0:
+                if failed >= len(results):
+                    self.status_label.setText("Couldn't check any decks for updates.")
+                else:
+                    noun = "deck" if failed == 1 else "decks"
+                    self.status_label.setText(f"No updates found. {failed:,} {noun} couldn't be checked.")
             else:
-                noun = "deck" if failed == 1 else "decks"
-                self.status_label.setText(f"No updates found. {failed:,} {noun} couldn't be checked.")
+                hint = (self._rate_limit_hint_text or "run Update all again in ~1 min").rstrip(".")
+                if failed + rate_limited >= len(results):
+                    if failed == 0:
+                        if hint.startswith("run "):
+                            self.status_label.setText(f"Paused at Jiten's rate limit ({hint}).")
+                        else:
+                            self.status_label.setText(self._rate_limit_hint_text or f"Paused at Jiten's rate limit ({hint}).")
+                    else:
+                        noun = "deck" if rate_limited == 1 else "decks"
+                        self.status_label.setText(
+                            f"Couldn't check any decks ({rate_limited:,} {noun} skipped by Jiten's rate limit)."
+                        )
+                else:
+                    noun = "deck" if rate_limited == 1 else "decks"
+                    msg = f"No updates found in checked decks. {rate_limited:,} {noun} not checked due to Jiten's rate limit ({hint})."
+                    if failed:
+                        f_noun = "deck" if failed == 1 else "decks"
+                        msg += f" {failed:,} {f_noun} couldn't be checked."
+                    self.status_label.setText(msg)
             self.skip_all_btn.setVisible(False)
             self.cancel_btn.setText("Close")
         self._sync_selection_state()
@@ -996,9 +1049,20 @@ class UpdateAllDecksDialog(QDialog):
                 parts.append(f"{total_rem:,} {noun} to remove")
             if parts:
                 deck_word = "deck" if len(selected) == 1 else "decks"
-                self.status_label.setText(f"{len(selected)} {deck_word} selected: {' · '.join(parts)}")
+                summary = f"{len(selected)} {deck_word} selected: {' · '.join(parts)}"
+                if self._rate_limited_count:
+                    hint = (self._rate_limit_hint_text or "run Update all again in ~1 min").rstrip(".")
+                    summary += f" · {self._rate_limited_count:,} not checked due to Jiten's rate limit ({hint})"
+                self.status_label.setText(summary)
             else:
-                self.status_label.setText("Select at least one deck with changes to update.")
+                if self._rate_limited_count:
+                    hint = (self._rate_limit_hint_text or "run Update all again in ~1 min").rstrip(".")
+                    self.status_label.setText(
+                        f"Select at least one deck with changes to update. "
+                        f"{self._rate_limited_count:,} not checked due to Jiten's rate limit ({hint})."
+                    )
+                else:
+                    self.status_label.setText("Select at least one deck with changes to update.")
 
         can_apply = bool(selected) and (total_add > 0 or include_rem)
         self.apply_btn.setEnabled(can_apply)

@@ -6,6 +6,7 @@ import html
 import json
 import os
 import textwrap
+import time
 import traceback
 from concurrent.futures import Future
 from typing import Any, Callable
@@ -40,6 +41,7 @@ BACKUP_ROOT = os.path.join(USER_FILES_DIR, "backups")
 COVERS_DIR = os.path.join(USER_FILES_DIR, "covers")
 
 WELCOME_DELAY_MS = 400
+ANKI_SYNC_TOAST_GRACE_SECONDS = 2.0
 
 _store: SnapshotStore | None = None
 _runner: SyncRunner | None = None
@@ -66,6 +68,8 @@ _preview_settings: Settings | None = None
 _card_info_active: bool = False
 _deck_render_hook: Callable[..., Any] | None = None
 _sync_dirty: bool = False
+_sync_dirty_gen: int = 0
+_last_anki_sync_finished: float = 0.0
 
 
 def _sync_hot_hook_flags(settings: Settings) -> None:
@@ -153,6 +157,26 @@ def _tip(text: str, period: int) -> None:
         return
     wrapped = "\n".join(textwrap.fill(line, width=60) if line else "" for line in text.splitlines())
     tooltip(html.escape(wrapped).replace("\n", "<br>"), period=period, parent=_mw)
+
+
+def _tip_after_anki_sync(text: str, period: int) -> None:
+    """Delays an automatic toast briefly so Anki's 'Collection synchronized.' toast stays visible."""
+    if _last_anki_sync_finished > 0.0:
+        remaining_s = _last_anki_sync_finished + ANKI_SYNC_TOAST_GRACE_SECONDS - time.monotonic()
+        if remaining_s > 0.05:
+            gen = _profile_gen
+            _schedule(int(remaining_s * 1000), lambda: _tip(text, period) if gen == _profile_gen else None)
+            return
+    _tip(text, period)
+
+
+def _on_anki_sync_finished() -> None:
+    global _last_anki_sync_finished
+    _last_anki_sync_finished = time.monotonic()
+    if _auto is not None:
+        _auto.sync_did_finish()
+    if _importer is not None:
+        _importer.on_anki_sync_finished()
 
 
 def _schedule(ms: int, fn: Callable[[], None]) -> None:
@@ -310,7 +334,7 @@ def _on_finished(result: PushResult) -> None:
         _auto.on_finished(result)
     if result.profile_name and result.profile_name != _profile_name():
         return
-    if result.ok:
+    if result.ok and (result.scan_dirty_gen is None or result.scan_dirty_gen == _sync_dirty_gen):
         _sync_dirty = False
     if result.missing_decks:
         _prune_missing_sync_decks(clear_backoff=False)
@@ -328,16 +352,16 @@ def _on_finished(result: PushResult) -> None:
     elif not result.ok and result.error_kind == "confirm":
         if "confirm" not in _problems_shown:
             _problems_shown.add("confirm")
-            _tip(result.summary(), 10000)
+            _tip_after_anki_sync(result.summary(), 10000)
     elif not result.ok and result.error_kind != "stopped":
-        _tip(result.summary(), 9000)
+        _tip_after_anki_sync(result.summary(), 9000)
     elif result.ok and result.cards_sent:
-        _tip(result.summary(), 7000 if has_notice else 5000)
+        _tip_after_anki_sync(result.summary(), 7000 if has_notice else 5000)
     elif result.ok and (result.config_problems or result.missing_decks):
         new = set(result.config_problems + result.missing_decks) - _problems_shown
         if new:
             _problems_shown.update(new)
-            _tip(result.summary(), 10000)
+            _tip_after_anki_sync(result.summary(), 10000)
     if result.ok and _backup is not None:
         _backup.maybe_run()
     if result.ok and result.cards_sent > 0 and _coverage is not None:
@@ -663,8 +687,9 @@ def _update_toolbar_sync_color(toolbar: Any = None) -> None:
 
 
 def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, _ease: int) -> None:
-    global _sync_dirty
-    if _sync_dirty or _anki_closing() or _mw.col is None:
+    global _sync_dirty, _sync_dirty_gen
+    sync_running = bool(_runner is not None and _runner.running)
+    if (_sync_dirty and not sync_running) or _anki_closing() or _mw.col is None:
         return
     settings = load_settings()
     if not settings.sync_enabled or not settings.api_key or not settings.decks:
@@ -693,6 +718,7 @@ def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, _ease: int) -> None:
             and card_ord == int(mapping.template_ord)
             and target_did in safe_deck_and_child_ids(_mw.col, deck.deck_id)
         ):
+            _sync_dirty_gen += 1
             _sync_dirty = True
             _update_toolbar_sync_color()
             return
@@ -852,13 +878,21 @@ def _on_deck_options_menu(menu: Any, deck_id: int) -> None:
 
 
 def _on_undo(out: Any) -> None:
-    if _importer is not None and not _anki_closing():
+    if _anki_closing():
+        return
+    if _importer is not None:
         _importer.on_undo(out)
+    if _deck_tools is not None:
+        _deck_tools.on_undo(out)
 
 
 def _on_operation_did_execute(changes: Any, _handler: Any) -> None:
-    if _importer is not None and not _anki_closing():
+    if _anki_closing():
+        return
+    if _importer is not None:
         _importer.on_operation_did_execute(changes)
+    if _deck_tools is not None:
+        _deck_tools.on_operation_did_execute(changes)
 
 
 def _on_deck_imported(link: Any) -> None:
@@ -888,11 +922,12 @@ def _on_js_message(handled: tuple[bool, Any], message: str, context: Any) -> tup
 
 
 def _on_profile_open() -> None:
-    global _profile_gen, _sync_dirty
+    global _profile_gen, _sync_dirty, _last_anki_sync_finished
     if _uninstalling:
         return
     _profile_gen += 1
     _sync_dirty = False
+    _last_anki_sync_finished = 0.0
     _problems_shown.clear()
     _ensure_deck_render_hook_last()
     settings = load_settings()
@@ -927,9 +962,10 @@ def _on_profile_open() -> None:
 
 
 def _on_profile_close() -> None:
-    global _profile_gen, _preview_settings, _card_info_active, _sync_dirty
+    global _profile_gen, _preview_settings, _card_info_active, _sync_dirty, _last_anki_sync_finished
     _profile_gen += 1
     _sync_dirty = False
+    _last_anki_sync_finished = 0.0
     _preview_settings = None
     if _uninstalling:
         _card_info_active = False
@@ -971,7 +1007,13 @@ def setup(mw: Any) -> None:
     _store = store
     cover_cache = CoverCache(COVERS_DIR)
     cache_store = CacheStore(USER_FILES_DIR)
-    imported_store = ImportedDeckStore(USER_FILES_DIR)
+    imported_store = ImportedDeckStore(
+        USER_FILES_DIR,
+        on_corrupt_backup=lambda _path, backup: _tip(
+            f"Jiten linked-decks file could not be read. Saved a backup to {os.path.basename(backup)}.",
+            9000,
+        ),
+    )
 
     _runner = SyncRunner(
         executor=AnkiExecutor(mw),
@@ -983,6 +1025,7 @@ def setup(mw: Any) -> None:
         confirm=_confirm,
         get_session_token=lambda: _profile_gen,
         get_note_word_ids=imported_store.note_word_ids_map,
+        get_dirty_gen=lambda: _sync_dirty_gen,
     )
     _auto = AutoSync(
         _runner,
@@ -1075,6 +1118,7 @@ def setup(mw: Any) -> None:
         run_background=_background,
         schedule=_schedule,
         get_note_word_ids=lambda: imported_store.note_word_ids_map(_profile_name()),
+        get_deck_field_maps=lambda: imported_store.deck_field_maps(_profile_name(), getattr(mw, "col", None)),
     )
     _deck_tools = DeckToolsController(
         mw=mw,
@@ -1102,17 +1146,11 @@ def setup(mw: Any) -> None:
             (_coverage is not None and _coverage.has_cached_update_for_anki_deck(anki_did))
             or (_importer is not None and _importer.has_cached_update_for_anki_deck(anki_did))
         ),
+        on_status_changed=_refresh_dialog,
     )
 
     gui_hooks.sync_will_start.append(_safe(_auto.sync_will_start))
-    gui_hooks.sync_did_finish.append(
-        _safe(
-            lambda: (
-                _auto.sync_did_finish() if _auto is not None else None,
-                _importer.on_anki_sync_finished() if _importer is not None else None,
-            )
-        )
-    )
+    gui_hooks.sync_did_finish.append(_safe(_on_anki_sync_finished))
     gui_hooks.state_did_change.append(_safe(_on_state_change))
     gui_hooks.profile_did_open.append(_safe(_on_profile_open))
     gui_hooks.profile_will_close.append(_safe(_on_profile_close))

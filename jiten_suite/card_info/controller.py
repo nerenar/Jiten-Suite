@@ -28,6 +28,7 @@ from ..client import (
     address_problem,
 )
 from ..importer.cache import RateLimiter, SessionCache
+from ..importer.field_map import note_type_mapping_from_field_map
 from ..qt_helpers import open_url_safely
 from ..settings import CardInfoSettings, Settings
 from ..sync.snapshot import SnapshotStore
@@ -150,6 +151,7 @@ class CardInfoController:
         schedule: Callable[[int, Callable[[], None]], None] | None = None,
         confirm_delete: Callable[[str], bool] | None = None,
         get_note_word_ids: Callable[[], dict[int, tuple[int, int]]] | None = None,
+        get_deck_field_maps: Callable[[], dict[tuple[int, int], dict[str, str]]] | None = None,
     ):
         self.mw = mw
         self.store = store
@@ -164,6 +166,8 @@ class CardInfoController:
         self._confirm_delete = confirm_delete
         self._get_note_word_ids = get_note_word_ids
         self._note_word_ids_cache: dict[int, tuple[int, int]] | None = None
+        self._get_deck_field_maps = get_deck_field_maps
+        self._deck_field_maps_cache: dict[tuple[int, int], dict[str, str]] | None = None
 
         self._states: OrderedDict[str, _CardState] = OrderedDict()
         self._preview_webs: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -205,9 +209,11 @@ class CardInfoController:
         self._loaded_freq_lists_key = ""
         self._loaded_freq_lists_no_plus_key = ""
         self._note_word_ids_cache = None
+        self._deck_field_maps_cache = None
 
     def invalidate_note_word_ids(self) -> None:
         self._note_word_ids_cache = None
+        self._deck_field_maps_cache = None
 
     def _lookup_stored_word_id(self, note_id: int) -> tuple[int, int] | None:
         if note_id <= 0 or self._get_note_word_ids is None:
@@ -218,6 +224,16 @@ class CardInfoController:
             except Exception:
                 self._note_word_ids_cache = {}
         return self._note_word_ids_cache.get(note_id)
+
+    def _lookup_deck_field_map(self, deck_id: int, mid: int) -> dict[str, str] | None:
+        if deck_id <= 0 or mid <= 0 or self._get_deck_field_maps is None:
+            return None
+        if self._deck_field_maps_cache is None:
+            try:
+                self._deck_field_maps_cache = dict(self._get_deck_field_maps() or {})
+            except Exception:
+                self._deck_field_maps_cache = {}
+        return self._deck_field_maps_cache.get((int(deck_id), int(mid)))
 
     def _render_settings(self) -> Settings:
         return self._preview_settings if self._preview_settings is not None else self.get_settings()
@@ -593,6 +609,10 @@ class CardInfoController:
         fields = list(getattr(note, "fields", []) or [])
         mid = int(getattr(note, "mid", 0) or 0)
         in_synced, mapping = find_sync_mapping(col, deck_id, mid, settings)
+        if mapping is None:
+            fmap = self._lookup_deck_field_map(deck_id, mid)
+            if fmap:
+                mapping = note_type_mapping_from_field_map(mid, fmap)
 
         embedded = extract_jiten_word_id(fields)
         if embedded is None:
