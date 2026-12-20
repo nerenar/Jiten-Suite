@@ -9,7 +9,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ..anki_helpers import iter_chunks
+from ..anki_helpers import iter_chunks, safe_deck_and_child_ids
 from ..client import MAX_APKG_BYTES
 from ..settings import DeckSync, NoteTypeMapping, Settings, normalize_parent_deck
 
@@ -682,3 +682,33 @@ def register_deck_with_sync(
         return SyncRegistrationResult("added", "Added to Jiten Sync. Run Jiten Sync to preview the changes.")
     new_tokens = [f"{int(deck_id)}:{int(mid)}:{mapped.fingerprint()}" for mid, mapped in mappings.items()]
     return SyncRegistrationResult("added", "Added to Jiten Sync.", tokens=new_tokens)
+
+
+def query_new_card_note_order(col: Any, deck_id: int, note_ids: list[int]) -> list[int]:
+    """Returns note IDs among note_ids with New cards (type = 0, including suspended/buried) in deck_id, ordered by due."""
+    if col is None or not deck_id or not note_ids:
+        return []
+    deck_ids = sorted(safe_deck_and_child_ids(col, int(deck_id)))
+    if not deck_ids:
+        return []
+    deck_placeholders = ",".join("?" for _ in deck_ids)
+    best_by_nid: dict[int, tuple[int, int]] = {}
+    unique_nids = sorted({int(n) for n in note_ids if int(n) > 0})
+    for chunk in iter_chunks(unique_nids):
+        nid_placeholders = ",".join("?" for _ in chunk)
+        rows = col.db.all(
+            f"select nid, min(due), min(id) from cards"
+            f" where did in ({deck_placeholders})"
+            f" and odid = 0 and type = 0"
+            f" and nid in ({nid_placeholders})"
+            f" group by nid",
+            *deck_ids,
+            *chunk,
+        )
+        for nid_raw, due_raw, cid_raw in rows:
+            nid = int(nid_raw)
+            key = (int(due_raw), int(cid_raw))
+            prev = best_by_nid.get(nid)
+            if prev is None or key < prev:
+                best_by_nid[nid] = key
+    return [nid for nid, _key in sorted(best_by_nid.items(), key=lambda pair: (pair[1], pair[0]))]

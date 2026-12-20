@@ -126,6 +126,48 @@ class PushResult:
         }
 
 
+def consume_new_unmapped_note_types(
+    store: SnapshotStore,
+    profile: str,
+    entries: list[str],
+) -> list[str]:
+    """Returns unmapped note-type notices not yet shown for this profile, persisting newly seen keys."""
+    if not entries or not profile:
+        return []
+    meta_key = f"sync_notices:{profile}"
+    try:
+        meta = store.get_meta(meta_key)
+    except Exception:
+        return []
+    seen = {str(item) for item in (meta.get("unmapped_note_types") or []) if item}
+    fresh: list[str] = []
+    for entry in entries:
+        key = str(entry).rsplit(" (", 1)[0].strip()
+        if key and key not in seen:
+            seen.add(key)
+            fresh.append(str(entry))
+    if fresh:
+        try:
+            updated = dict(meta)
+            updated["unmapped_note_types"] = sorted(seen)
+            store.set_meta(meta_key, updated)
+        except Exception:
+            pass
+    return fresh
+
+
+def format_unmapped_note_types_notice(entries: list[str]) -> str:
+    """Formats a one-time notice explaining that studied cards of unmapped note types were skipped."""
+    if not entries:
+        return ""
+    noun = "Note type" if len(entries) == 1 else "Note types"
+    pronoun = "it" if len(entries) == 1 else "them"
+    return (
+        f"{noun} not synced: {', '.join(entries)}. "
+        f"Add {pronoun} in Jiten Settings → Decks to sync → Edit…"
+    )
+
+
 class SyncRunner:
     def __init__(
         self,

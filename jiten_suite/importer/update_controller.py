@@ -104,6 +104,7 @@ class DeckUpdateController:
         self.update_dialog: Any = None
         self.update_check_inflight: bool = False
         self.study_update_check_inflight: bool = False
+        self._study_poll_seq: int = 0
         self.study_startup_pending: bool = False
         self.polled_decks: dict[int, MediaDeck] = {}
         self.polled_study_decks: dict[int, MediaDeck] = {}
@@ -114,6 +115,7 @@ class DeckUpdateController:
         self.link_changes.clear()
         self.update_check_inflight = False
         self.study_update_check_inflight = False
+        self._study_poll_seq += 1
         self.study_startup_pending = False
         self.polled_decks.clear()
         self.polled_study_decks.clear()
@@ -121,7 +123,12 @@ class DeckUpdateController:
         self.auto_update_attempted.clear()
 
     def on_account_changed(self) -> None:
+        self._study_poll_seq += 1
+        self.study_update_check_inflight = False
         self.polled_study_decks.clear()
+        self.pending_auto_update = {
+            k: v for k, v in self.pending_auto_update.items() if k[0] != "study"
+        }
         self.auto_update_attempted.clear()
 
     def close_dialog(self) -> None:
@@ -277,8 +284,11 @@ class DeckUpdateController:
             return
 
         gen = self.host.get_profile_gen()
+        account = settings.account_key_id
         client = self.host.make_client(settings)
         wanted_ids = {int(link.study_deck_id or 0) for link in eligible if (link.study_deck_id or 0) > 0}
+        self._study_poll_seq += 1
+        poll_seq = self._study_poll_seq
         self.study_startup_pending = False
         self.study_update_check_inflight = True
 
@@ -292,9 +302,17 @@ class DeckUpdateController:
             return found
 
         def ok(found: dict[int, MediaDeck]) -> None:
-            if gen != self.host.get_profile_gen() or self.host.anki_closing():
+            if gen != self.host.get_profile_gen() or self.host.anki_closing() or poll_seq != self._study_poll_seq:
                 return
             self.study_update_check_inflight = False
+            cur_settings = self.host.get_settings()
+            if (
+                cur_settings.account_key_id != account
+                or not cur_settings.setup_done
+                or not cur_settings.importer.enabled
+                or not cur_settings.importer.enable_deck_updates
+            ):
+                return
             self.polled_study_decks.update(found)
             merged_counts = dict(existing_remote)
             for sid, deck in found.items():
@@ -304,7 +322,6 @@ class DeckUpdateController:
                     self.host.imported_store.save_study_update_cache(profile, time.time(), merged_counts)
                 except OSError:
                     pass
-                cur_settings = self.host.get_settings()
                 # For legacy Study Deck links with baseline 0 when auto-update is off, seed baseline
                 # quietly if total word count matches our imported note count.
                 if not cur_settings.importer.auto_update_linked_decks:
@@ -327,10 +344,12 @@ class DeckUpdateController:
                 self.maybe_auto_update_decks({}, study_decks_by_id=found)
 
         def fail(error: Exception) -> None:
-            if gen != self.host.get_profile_gen() or self.host.anki_closing():
+            if gen != self.host.get_profile_gen() or self.host.anki_closing() or poll_seq != self._study_poll_seq:
                 return
             self.study_update_check_inflight = False
-            self.host.record_rate_error("fixed", settings.account_key_id, error)
+            if self.host.get_settings().account_key_id != account:
+                return
+            self.host.record_rate_error("fixed", account, error)
 
         self.host.run_background(fetch, ok, fail)
 
@@ -488,6 +507,7 @@ class DeckUpdateController:
         result: DeckUpdateResult,
         *,
         unique_word_count: int | None,
+        word_count: int | None = None,
         children_deck_count: int | None,
         imported_at: str,
         download_payload: dict[str, Any] | None = None,
@@ -497,6 +517,7 @@ class DeckUpdateController:
             before,
             result,
             unique_word_count=unique_word_count,
+            word_count=word_count,
             children_deck_count=children_deck_count,
             imported_at=imported_at,
             download_payload=download_payload,
@@ -531,11 +552,18 @@ class DeckUpdateController:
         link: ImportedDeckLink,
         unique_word_count: int | None,
         children_deck_count: int | None,
+        *,
+        word_count: int | None = None,
     ) -> ImportedDeckLink:
         synced = replace(
             link,
             jiten_unique_word_count=(
                 unique_word_count if unique_word_count is not None else link.jiten_unique_word_count
+            ),
+            jiten_word_count=(
+                0
+                if link.is_study_deck
+                else (int(word_count) if (word_count is not None and int(word_count) > 0) else link.jiten_word_count)
             ),
             jiten_children_count=(
                 children_deck_count if children_deck_count is not None else link.jiten_children_count
@@ -646,6 +674,14 @@ class DeckUpdateController:
         if self.host.on_link_updated is not None:
             self.host.on_link_updated()
 
+    def _should_defer_auto_update(self) -> bool:
+        return (
+            getattr(self.host.mw, "state", None) != "deckBrowser"
+            or self.host.anki_syncing()
+            or self.host.has_open_importer_dialog()
+            or self.update_dialog is not None
+        )
+
     def maybe_auto_update_decks(
         self,
         decks_by_id: dict[int, MediaDeck],
@@ -697,13 +733,7 @@ class DeckUpdateController:
             return
 
         # Never modify decks while the user is reviewing, browsing, syncing, or inside a dialog.
-        if (
-            getattr(self.host.mw, "state", None) != "deckBrowser"
-            or self.host.anki_syncing()
-            or self.host.is_operation_inflight()
-            or self.host.has_open_importer_dialog()
-            or self.update_dialog is not None
-        ):
+        if self._should_defer_auto_update() or self.host.is_operation_inflight():
             for _link, deck in eligible:
                 self.pending_auto_update[_pending_key(_link, deck)] = deck
             return
@@ -743,7 +773,7 @@ class DeckUpdateController:
                         if len(skipped_empty_decks) == 1
                         else f"{len(skipped_empty_decks)} decks"
                     )
-                    extra_parts.append(f"Skipped {skip_label} (downloaded 0 words; review in Update from Jiten).")
+                    extra_parts.append(f"Skipped {skip_label} (downloaded 0 words, review in Update from Jiten).")
                 if link_save_failed_decks:
                     fail_label = (
                         link_save_failed_decks[0]
@@ -773,13 +803,6 @@ class DeckUpdateController:
                 and current.account_key_id == account
             )
 
-        def should_defer() -> bool:
-            return (
-                getattr(self.host.mw, "state", None) != "deckBrowser"
-                or self.update_dialog is not None
-                or self.host.anki_syncing()
-            )
-
         def step(idx: int) -> None:
             nonlocal total_added, total_removed
             if gen != self.host.get_profile_gen():
@@ -791,7 +814,7 @@ class DeckUpdateController:
                 finish()
                 return
             # Abort cleanly if user left the deck screen, started syncing, or opened a dialog mid-batch.
-            if should_defer():
+            if self._should_defer_auto_update():
                 for rem_link, rem_deck in eligible[idx:]:
                     self.pending_auto_update[_pending_key(rem_link, rem_deck)] = rem_deck
                 finish()
@@ -811,7 +834,7 @@ class DeckUpdateController:
                 if self.host.anki_closing():
                     self.host.end_deck_operation()
                     return
-                if should_defer():
+                if self._should_defer_auto_update():
                     self.auto_update_attempted.discard(sig)
                     for rem_link, rem_deck in eligible[idx:]:
                         self.pending_auto_update[_pending_key(rem_link, rem_deck)] = rem_deck
@@ -839,6 +862,7 @@ class DeckUpdateController:
                         settings=cur_settings,
                         jiten_title=deck.title_for(cur_settings.title_language),
                         jiten_unique_word_count=int(deck.unique_word_count or 0),
+                        jiten_word_count=0 if link.is_study_deck else int(deck.word_count or 0),
                         jiten_children_count=0 if link.is_study_deck else int(deck.children_deck_count or 0),
                     )
                     # Guard against an unexpectedly empty download silently removing all untouched new notes.
@@ -871,6 +895,7 @@ class DeckUpdateController:
                         link,
                         res,
                         unique_word_count=max(0, int(deck.unique_word_count or 0)),
+                        word_count=0 if link.is_study_deck else max(0, int(deck.word_count or 0)),
                         children_deck_count=0 if link.is_study_deck else max(0, int(deck.children_deck_count or 0)),
                         imported_at=utc_now_iso(),
                         notify_error=False,
@@ -1042,6 +1067,11 @@ class DeckUpdateController:
         # Track the latest fetched Jiten counts for skip/apply even when opened from deck gear menu.
         latest_counts: dict[str, int | None] = {
             "unique": cached.unique_word_count if cached.has_counts else None,
+            "words": (
+                max(0, int(cached.deck.word_count or 0))
+                if (cached.deck is not None and not link.is_study_deck)
+                else None
+            ),
             "children": cached.children_deck_count if cached.has_counts else None,
         }
         latest_link_box: list[ImportedDeckLink] = [link]
@@ -1068,6 +1098,7 @@ class DeckUpdateController:
                 incoming, deck_info = fetched
                 if deck_info is not None:
                     latest_counts["unique"] = max(0, int(deck_info.unique_word_count or 0))
+                    latest_counts["words"] = 0 if cur_link.is_study_deck else max(0, int(deck_info.word_count or 0))
                     latest_counts["children"] = (
                         0 if cur_link.is_study_deck else max(0, int(deck_info.children_deck_count or 0))
                     )
@@ -1092,6 +1123,7 @@ class DeckUpdateController:
                         settings=cur_settings,
                         jiten_title=title,
                         jiten_unique_word_count=latest_counts["unique"],
+                        jiten_word_count=latest_counts["words"],
                         jiten_children_count=latest_counts["children"],
                     )
 
@@ -1105,6 +1137,7 @@ class DeckUpdateController:
                             latest_link_box[0],
                             latest_counts["unique"],
                             latest_counts["children"],
+                            word_count=latest_counts["words"],
                         )
                     done(plan, None)
 
@@ -1147,6 +1180,7 @@ class DeckUpdateController:
                     latest_link_box[0],
                     result,
                     unique_word_count=latest_counts["unique"],
+                    word_count=latest_counts["words"],
                     children_deck_count=latest_counts["children"],
                     imported_at=utc_now_iso(),
                     download_payload=payload,
@@ -1305,6 +1339,7 @@ class DeckUpdateController:
                             settings=cur_settings,
                             jiten_title=deck.title_for(cur_settings.title_language),
                             jiten_unique_word_count=max(0, int(deck.unique_word_count or 0)),
+                            jiten_word_count=0 if link.is_study_deck else max(0, int(deck.word_count or 0)),
                             jiten_children_count=max(0, int(deck.children_deck_count or 0)),
                         )
 
@@ -1317,6 +1352,7 @@ class DeckUpdateController:
                                 link,
                                 max(0, int(deck.unique_word_count or 0)),
                                 max(0, int(deck.children_deck_count or 0)),
+                                word_count=0 if link.is_study_deck else max(0, int(deck.word_count or 0)),
                             )
                         results_acc.append((link, plan, None))
                         step(idx + 1)
@@ -1413,6 +1449,7 @@ class DeckUpdateController:
                             link,
                             res,
                             unique_word_count=plan.jiten_unique_word_count,
+                            word_count=plan.jiten_word_count,
                             children_deck_count=plan.jiten_children_count,
                             imported_at=now_iso,
                             notify_error=False,

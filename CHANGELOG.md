@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+- Add an option in Deck Tools to automatically suspend duplicate new cards in other Jiten-connected decks when reviewing or syncing reviews from other devices.
+- Improve rate limit handling when updating many linked decks at once.
+- Various bug fixes and minor UI improvements.
+
 ## 1.0.1
 
 - Fix Coverage above/below positioning.

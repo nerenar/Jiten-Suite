@@ -550,6 +550,146 @@ class DeckUpdateLinkTests(unittest.TestCase):
             self.assertEqual(len(bg_callbacks), 2)
             self.assertEqual(ctrl._updater.pending_auto_update, {})
 
+    def test_auto_update_defers_when_importer_opens_mid_download(self) -> None:
+        from jiten_suite.client import MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import ImporterSettings, Settings
+
+        class _FakeDecks:
+            def get(self, did: int, default: object = False):
+                return {"id": did, "name": f"Deck {did}"}
+
+        class _FakeCol:
+            decks = _FakeDecks()
+
+        class _FakeMw:
+            state = "deckBrowser"
+            col = _FakeCol()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "imported.json"))
+            store.record(
+                "Main",
+                ImportedDeckLink(
+                    anki_deck_id=10,
+                    jiten_deck_id=1,
+                    anki_deck_name="Deck 1",
+                    download_payload={"format": "Anki"},
+                    jiten_unique_word_count=10,
+                ),
+            )
+            settings = Settings(
+                setup_done=True,
+                importer=ImporterSettings(enabled=True, auto_update_linked_decks=True),
+            )
+            bg_callbacks = []
+            ctrl = ImporterController(
+                mw=_FakeMw(),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda fn, ok, fail: bg_callbacks.append((ok, fail)),
+                get_profile_name=lambda: "Main",
+                imported_store=store,
+            )
+            deck1 = MediaDeck(deck_id=1, media_type=1, original_title="Deck 1", unique_word_count=15)
+            ctrl.maybe_auto_update_decks({1: deck1})
+            self.assertEqual(len(bg_callbacks), 1)
+            self.assertTrue(ctrl.is_operation_inflight())
+
+            # Simulate user opening the Importer dialog while download is in flight.
+            ctrl._dialog = object()
+            bg_callbacks[0][0]([])
+
+            self.assertFalse(ctrl.is_operation_inflight())
+            self.assertIn(("media", 1), ctrl._updater.pending_auto_update)
+            self.assertEqual(ctrl._updater.auto_update_attempted, set())
+
+    def test_study_deck_poll_ignores_stale_callback_after_account_switch(self) -> None:
+        from jiten_suite.client import JitenError, MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import ImporterSettings, Settings
+
+        class _FakeDecks:
+            def get(self, did: int, default: object = False):
+                return {"id": did, "name": f"Deck {did}"}
+
+        class _FakeCol:
+            decks = _FakeDecks()
+
+        class _FakeMw:
+            state = "deckBrowser"
+            col = _FakeCol()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "imported.json"))
+            store.record(
+                "Main",
+                ImportedDeckLink(
+                    anki_deck_id=20,
+                    jiten_deck_id=0,
+                    study_deck_id=5,
+                    study_deck_title="NHK Deck",
+                    anki_deck_name="NHK Deck",
+                    download_payload={"format": "Anki"},
+                    jiten_unique_word_count=10,
+                ),
+            )
+            settings_a = Settings(
+                api_key="account-a-key",
+                setup_done=True,
+                importer=ImporterSettings(enabled=True, auto_update_linked_decks=True),
+            )
+            settings_b = Settings(
+                api_key="account-b-key",
+                setup_done=True,
+                importer=ImporterSettings(enabled=True, auto_update_linked_decks=True),
+            )
+            current = [settings_a]
+            bg_callbacks = []
+            ctrl = ImporterController(
+                mw=_FakeMw(),
+                cover_cache=CoverCache(tmp),
+                get_settings=lambda: current[0],
+                save_settings=lambda _s: None,
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                run_background=lambda fn, ok, fail: bg_callbacks.append((fn, ok, fail)),
+                get_profile_name=lambda: "Main",
+                imported_store=store,
+            )
+
+            # Start a study deck poll on account A.
+            ctrl.maybe_check_study_updates_in_background(force=True)
+            self.assertEqual(len(bg_callbacks), 1)
+            self.assertTrue(ctrl._updater.study_update_check_inflight)
+
+            # Switch to account B before account A's response returns.
+            current[0] = settings_b
+            ctrl.on_settings_saved(settings_a, settings_b)
+            # Clear any newly scheduled poll from settings save so we can verify stale callback queues nothing.
+            stale_ok = bg_callbacks[0][1]
+            stale_fail = bg_callbacks[0][2]
+            calls_after_switch = len(bg_callbacks)
+
+            stale_deck = MediaDeck(deck_id=5, media_type=0, original_title="NHK Deck", unique_word_count=25, study_deck_id=5)
+            stale_ok({5: stale_deck})
+
+            self.assertEqual(ctrl._updater.polled_study_decks, {})
+            self.assertEqual(store.load_study_update_cache("Main")[1], {})
+            self.assertEqual(len(bg_callbacks), calls_after_switch)
+            self.assertEqual(ctrl._updater.pending_auto_update, {})
+
+            # Stale fail from account A must not rate-limit account B either.
+            stale_fail(JitenError("rate_limited", "Too many requests.", 429, retry_after=60))
+            self.assertIsNone(ctrl.check_rate_limit("fixed"))
+
 
 @unittest.skipIf(Collection is None, "anki package not installed")
 class DeckUpdaterCollectionTests(unittest.TestCase):

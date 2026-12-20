@@ -678,6 +678,8 @@ class DeckToolsSettings:
     suspend_include_mature: bool = True
     suspend_include_blacklisted: bool = True
     suspend_include_young: bool = False
+    auto_suspend_duplicates: bool = False
+    auto_suspend_cross_notetype: bool = False
 
     @classmethod
     def from_config(cls, conf: dict[str, Any] | None) -> "DeckToolsSettings":
@@ -688,6 +690,8 @@ class DeckToolsSettings:
             suspend_include_mature=bool(conf.get("suspend_include_mature", True)),
             suspend_include_blacklisted=bool(conf.get("suspend_include_blacklisted", True)),
             suspend_include_young=bool(conf.get("suspend_include_young", False)),
+            auto_suspend_duplicates=bool(conf.get("auto_suspend_duplicates", False)),
+            auto_suspend_cross_notetype=bool(conf.get("auto_suspend_cross_notetype", False)),
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -697,6 +701,8 @@ class DeckToolsSettings:
             "suspend_include_mature": bool(self.suspend_include_mature),
             "suspend_include_blacklisted": bool(self.suspend_include_blacklisted),
             "suspend_include_young": bool(self.suspend_include_young),
+            "auto_suspend_duplicates": bool(self.auto_suspend_duplicates),
+            "auto_suspend_cross_notetype": bool(self.auto_suspend_cross_notetype),
         }
 
 

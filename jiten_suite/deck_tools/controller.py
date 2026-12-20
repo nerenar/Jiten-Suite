@@ -25,17 +25,29 @@ from .frequency import (
     plan_reposition,
 )
 from .suspend import (
+    AUTO_SUSPEND_SYNC_LOOKBACK_MS,
+    AUTO_SUSPEND_SYNC_UNDO_LABEL,
+    DuplicateNewCardIndex,
+    REVERT_SUSPEND_UNDO_LABEL,
     RevertResult,
+    SUSPEND_KNOWN_UNDO_LABEL,
     SuspendApplyResult,
     SuspendPlan,
+    UNSUSPEND_ALL_UNDO_LABEL,
+    allowed_cross_notetype_ords,
     apply_suspend_plan,
+    build_duplicate_new_card_index,
     build_known_state_index,
     collect_new_deck_cards,
     collect_resolved_word_keys,
+    connected_jiten_deck_ids,
     count_tagged_suspended,
     count_unsuspend_all_status,
     match_known_cards,
+    max_revlog_id,
     revert_suspend_batch,
+    suspend_duplicate_new_cards_for_review,
+    suspend_duplicate_new_cards_for_sync,
     unsuspend_all_tagged,
 )
 from .ui import ReorderFrequencyDialog, SuspendKnownDialog
@@ -45,9 +57,10 @@ from .ui import ReorderFrequencyDialog, SuspendKnownDialog
 class _SuspendUndoEntry:
     step: int
     profile: str
-    kind: str  # "suspend" or "revert"
+    kind: str  # "suspend", "revert", "auto_suspend", or "auto_suspend_sync"
     card_ids: list[int]
     batch_id: int = 0
+    op_name: str = ""
     undone: bool = False
 
 
@@ -64,7 +77,10 @@ class DeckToolsController:
         anki_closing: Callable[[], bool],
         open_settings: Callable[[], None],
         notify: Callable[[str, int], None],
+        notify_after_sync: Callable[[str, int], None] | None = None,
+        schedule: Callable[[int, Callable[[], None]], None] | None = None,
         run_background: Callable[[Callable[[], Any], Callable[[Any], None], Callable[[Exception], None]], None],
+        run_with_collection: Callable[[Callable[[Any], Any], Callable[[Any], None], Callable[[Exception], None]], None] | None = None,
         imported_store: ImportedDeckStore | None = None,
         on_update_linked_deck: Callable[[int], None] | None = None,
         on_link_anki_deck: Callable[[int], None] | None = None,
@@ -80,7 +96,10 @@ class DeckToolsController:
         self.anki_closing = anki_closing
         self.open_settings = open_settings
         self.notify = notify
+        self.notify_after_sync = notify_after_sync or notify
+        self.schedule = schedule
         self.run_background = run_background
+        self.run_with_collection = run_with_collection
         self.imported_store = imported_store
         self.on_update_linked_deck = on_update_linked_deck
         self.on_link_anki_deck = on_link_anki_deck
@@ -94,7 +113,75 @@ class DeckToolsController:
         self._custom_lists_key: str = ""
         self._custom_lists_no_plus_key: str = ""
         self._last_session_batch_id: int | None = None
-        self._undo_entries: deque[_SuspendUndoEntry] = deque(maxlen=20)
+        self._undo_entries: deque[_SuspendUndoEntry] = deque(maxlen=100)
+        self._dup_index: DuplicateNewCardIndex | None = None
+        self._dup_index_dirty: bool = True
+        self._dup_index_building: bool = False
+        self._dup_index_gen: int = 0
+        self._in_auto_suspend: bool = False
+        self._review_auto_suspended_cids: set[int] = set()
+        self._pre_sync_window_ms: int | None = None
+        self._pre_sync_revlog_ids: set[int] | None = None
+        self._pre_sync_profile: str = ""
+        self._skip_sync_catchup: bool = False
+
+    def invalidate_duplicate_index(self) -> None:
+        self._dup_index = None
+        self._dup_index_dirty = True
+        self._dup_index_gen += 1
+
+    @staticmethod
+    def _auto_suspend_active(settings: Settings) -> bool:
+        return bool(
+            settings.setup_done
+            and settings.deck_tools.enabled
+            and settings.deck_tools.auto_suspend_duplicates
+        )
+
+    @staticmethod
+    def _dup_cursor_key(profile: str) -> str:
+        return f"dup_cursor:{profile}"
+
+    def _init_dup_enabled_at_ms(self, col: Any, profile: str, *, force: bool = False) -> int:
+        key = self._dup_cursor_key(profile)
+        meta = self.store.get_meta(key)
+        if not force:
+            raw = meta.get("enabled_at_ms")
+            if isinstance(raw, (int, float)) and int(raw) > 0:
+                return int(raw)
+        ts = max(int(time.time() * 1000), max_revlog_id(col))
+        updated = dict(meta)
+        updated["enabled_at_ms"] = ts
+        if force:
+            updated.pop("pending_cids", None)
+        self.store.set_meta(key, updated)
+        return ts
+
+    def _get_pending_sync_cids(self, profile: str) -> list[int]:
+        raw = self.store.get_meta(self._dup_cursor_key(profile)).get("pending_cids")
+        if not isinstance(raw, list):
+            return []
+        return [int(c) for c in raw if isinstance(c, int) and c > 0]
+
+    def _set_pending_sync_cids(self, profile: str, card_ids: list[int]) -> None:
+        key = self._dup_cursor_key(profile)
+        meta = dict(self.store.get_meta(key))
+        clean = sorted({int(c) for c in card_ids if int(c) > 0})
+        if clean:
+            meta["pending_cids"] = clean
+        else:
+            meta.pop("pending_cids", None)
+        self.store.set_meta(key, meta)
+
+    def _capture_pre_sync_revlog(self, col: Any, profile: str) -> None:
+        enabled_at_ms = self._init_dup_enabled_at_ms(col, profile, force=False)
+        now_ms = int(time.time() * 1000)
+        window_ms = max(enabled_at_ms, now_ms - AUTO_SUSPEND_SYNC_LOOKBACK_MS)
+        self._pre_sync_window_ms = window_ms
+        self._pre_sync_profile = profile
+        self._pre_sync_revlog_ids = {
+            int(r[0]) for r in col.db.all("select id from revlog where id > ?", window_ms)
+        }
 
     def on_profile_open(self) -> None:
         self._close_dialog()
@@ -104,6 +191,22 @@ class DeckToolsController:
         self._custom_lists_no_plus_key = ""
         self._last_session_batch_id = None
         self._undo_entries.clear()
+        self._review_auto_suspended_cids.clear()
+        self._pre_sync_window_ms = None
+        self._pre_sync_revlog_ids = None
+        self._pre_sync_profile = ""
+        self._skip_sync_catchup = False
+        self.invalidate_duplicate_index()
+        col = getattr(self.mw, "col", None)
+        if col is not None and self._auto_suspend_active(self.get_settings()):
+            profile = self.get_profile_name()
+            self._init_dup_enabled_at_ms(col, profile, force=False)
+            if self._get_pending_sync_cids(profile) and self.schedule is not None:
+                gen = self.get_profile_gen()
+                self.schedule(
+                    1500,
+                    lambda: self.drain_pending_sync_catchup() if gen == self.get_profile_gen() else None,
+                )
 
     def on_profile_close(self) -> None:
         self._close_dialog()
@@ -113,6 +216,20 @@ class DeckToolsController:
         self._custom_lists_no_plus_key = ""
         self._last_session_batch_id = None
         self._undo_entries.clear()
+        self._review_auto_suspended_cids.clear()
+        self._skip_sync_catchup = True
+        col = getattr(self.mw, "col", None)
+        if col is not None and self._auto_suspend_active(self.get_settings()):
+            try:
+                self._capture_pre_sync_revlog(col, self.get_profile_name())
+            except Exception:
+                self._pre_sync_window_ms = None
+                self._pre_sync_revlog_ids = None
+        else:
+            self._pre_sync_window_ms = None
+            self._pre_sync_revlog_ids = None
+            self._pre_sync_profile = ""
+        self.invalidate_duplicate_index()
 
     def on_settings_saved(self, previous: Settings, settings: Settings) -> None:
         if previous.account_key_id != settings.account_key_id:
@@ -122,6 +239,15 @@ class DeckToolsController:
             self._custom_lists_no_plus_key = ""
         if previous.deck_tools.enabled and not settings.deck_tools.enabled:
             self._close_dialog()
+        prev_active = self._auto_suspend_active(previous)
+        now_active = self._auto_suspend_active(settings)
+        if not prev_active and now_active:
+            col = getattr(self.mw, "col", None)
+            if col is not None:
+                self._init_dup_enabled_at_ms(col, self.get_profile_name(), force=True)
+        elif prev_active and not now_active:
+            self._set_pending_sync_cids(self.get_profile_name(), [])
+        self.invalidate_duplicate_index()
 
     def _close_dialog(self) -> None:
         if self._dialog is not None:
@@ -366,7 +492,7 @@ class DeckToolsController:
             return
         try:
             status = col.undo_status()
-            if status.undo.startswith("Jiten: "):
+            if kind == "auto_suspend" or status.undo.startswith("Jiten: "):
                 self._undo_entries.append(
                     _SuspendUndoEntry(
                         step=int(status.last_step),
@@ -374,10 +500,299 @@ class DeckToolsController:
                         kind=kind,
                         card_ids=list(card_ids),
                         batch_id=int(batch_id),
+                        op_name=str(status.undo or ""),
                     )
                 )
         except Exception:
             pass
+
+    @staticmethod
+    def _undo_kind_for_op(op_name: str) -> str:
+        if op_name == SUSPEND_KNOWN_UNDO_LABEL:
+            return "suspend"
+        if op_name == AUTO_SUSPEND_SYNC_UNDO_LABEL:
+            return "auto_suspend_sync"
+        if op_name in (REVERT_SUSPEND_UNDO_LABEL, UNSUSPEND_ALL_UNDO_LABEL):
+            return "revert"
+        # Anki localizes "Answer Card", so merged review auto-suspend entries fall back to step/op matching.
+        return "auto_suspend"
+
+    def _load_duplicate_index_inputs(
+        self,
+        col: Any,
+        settings: Settings,
+        profile: str,
+    ) -> tuple[set[int], dict[int, tuple[int, int]] | None, dict[tuple[int, int], dict[str, str]] | None]:
+        connected_dids = connected_jiten_deck_ids(col, settings, self.imported_store, profile)
+        if not connected_dids:
+            return set(), None, None
+        note_word_ids = (
+            self.imported_store.note_word_ids_map(profile)
+            if self.imported_store is not None
+            else None
+        )
+        deck_field_maps = (
+            self.imported_store.deck_field_maps(profile, col)
+            if self.imported_store is not None
+            else None
+        )
+        return connected_dids, note_word_ids, deck_field_maps
+
+    def _build_duplicate_index(self, col: Any, settings: Settings, profile: str) -> DuplicateNewCardIndex:
+        connected_dids, note_word_ids, deck_field_maps = self._load_duplicate_index_inputs(col, settings, profile)
+        if not connected_dids:
+            return DuplicateNewCardIndex()
+        return build_duplicate_new_card_index(
+            col,
+            connected_dids,
+            settings,
+            note_word_ids=note_word_ids,
+            deck_field_maps=deck_field_maps,
+        )
+
+    def _warm_duplicate_index_async(self) -> None:
+        if self._dup_index_building or self.anki_closing() or self.run_with_collection is None:
+            return
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return
+        settings = self.get_settings()
+        if not self._auto_suspend_active(settings):
+            return
+        profile = self.get_profile_name()
+        connected_dids, note_word_ids, deck_field_maps = self._load_duplicate_index_inputs(col, settings, profile)
+        if not connected_dids:
+            self._dup_index = DuplicateNewCardIndex()
+            self._dup_index_dirty = False
+            return
+        profile_gen = self.get_profile_gen()
+        index_gen = self._dup_index_gen
+        self._dup_index_building = True
+
+        def op(bg_col: Any) -> DuplicateNewCardIndex:
+            return build_duplicate_new_card_index(
+                bg_col,
+                connected_dids,
+                settings,
+                note_word_ids=note_word_ids,
+                deck_field_maps=deck_field_maps,
+            )
+
+        def ok(index: DuplicateNewCardIndex) -> None:
+            self._dup_index_building = False
+            if (
+                self.anki_closing()
+                or profile_gen != self.get_profile_gen()
+                or index_gen != self._dup_index_gen
+            ):
+                return
+            self._dup_index = index
+            self._dup_index_dirty = False
+
+        def fail(_error: Exception) -> None:
+            self._dup_index_building = False
+
+        self.run_with_collection(op, ok, fail)
+
+    def on_state_change(self, new_state: str, old_state: str) -> None:
+        if self.anki_closing():
+            return
+        if new_state == "review" and old_state != "review":
+            self._review_auto_suspended_cids.clear()
+            if self._dup_index is None or self._dup_index_dirty:
+                self._warm_duplicate_index_async()
+        elif old_state == "review" and new_state != "review":
+            if self._review_auto_suspended_cids:
+                count = len(self._review_auto_suspended_cids)
+                self._review_auto_suspended_cids.clear()
+                noun = "card" if count == 1 else "cards"
+                self.notify(f"Jiten: Suspended {count:,} duplicate new {noun} in other decks.", 5000)
+
+    def on_reviewer_did_answer_card(self, card: Any, ease: int) -> list[int]:
+        if int(ease or 0) < 2 or self.anki_closing():
+            return []
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return []
+        settings = self.get_settings()
+        if not self._auto_suspend_active(settings):
+            return []
+        profile = self.get_profile_name()
+        if self._dup_index is None or self._dup_index_dirty:
+            self._dup_index = self._build_duplicate_index(col, settings, profile)
+            self._dup_index_dirty = False
+            self._dup_index_gen += 1
+
+        connected_dids = set(self._dup_index.deck_ids)
+        if not connected_dids:
+            return []
+        raw_odid = int(getattr(card, "odid", 0) or 0)
+        raw_did = int(getattr(card, "did", 0) or 0)
+        if (raw_odid or raw_did) not in connected_dids:
+            return []
+
+        cross_nt = bool(settings.deck_tools.auto_suspend_cross_notetype)
+        cross_ords = allowed_cross_notetype_ords(col, settings) if cross_nt else None
+        self._in_auto_suspend = True
+        try:
+            cids = suspend_duplicate_new_cards_for_review(
+                col,
+                self.store,
+                profile,
+                card,
+                settings=settings,
+                index=self._dup_index,
+                connected_dids=connected_dids,
+                note_word_ids=self._dup_index.note_word_ids,
+                deck_field_maps=self._dup_index.deck_field_maps,
+                cross_notetype=cross_nt,
+                allowed_cross_ords=cross_ords,
+            )
+        finally:
+            self._in_auto_suspend = False
+
+        if cids:
+            self._remember_undo(col, profile, "auto_suspend", cids)
+            self._review_auto_suspended_cids.update(cids)
+            self._notify_status_changed()
+        return cids
+
+    def on_anki_sync_will_start(self) -> None:
+        col = getattr(self.mw, "col", None)
+        settings = self.get_settings()
+        if self.anki_closing():
+            self._skip_sync_catchup = True
+            if self._pre_sync_window_ms is None and col is not None and self._auto_suspend_active(settings):
+                try:
+                    self._capture_pre_sync_revlog(col, self.get_profile_name())
+                except Exception:
+                    pass
+            return
+        self._skip_sync_catchup = False
+        if not self._auto_suspend_active(settings):
+            self._pre_sync_window_ms = None
+            self._pre_sync_revlog_ids = None
+            self._pre_sync_profile = ""
+            return
+        if col is None:
+            return
+        self._capture_pre_sync_revlog(col, self.get_profile_name())
+
+    def _run_sync_duplicate_catchup(
+        self,
+        col: Any,
+        settings: Settings,
+        profile: str,
+        reviewed_cids: list[int],
+    ) -> list[int]:
+        if not reviewed_cids:
+            return []
+        index = self._build_duplicate_index(col, settings, profile)
+        connected_dids = set(index.deck_ids)
+        if not connected_dids:
+            return []
+        cross_nt = bool(settings.deck_tools.auto_suspend_cross_notetype)
+        cross_ords = allowed_cross_notetype_ords(col, settings) if cross_nt else None
+
+        self._in_auto_suspend = True
+        try:
+            suspended = suspend_duplicate_new_cards_for_sync(
+                col,
+                self.store,
+                profile,
+                reviewed_cids,
+                settings=settings,
+                index=index,
+                connected_dids=connected_dids,
+                note_word_ids=index.note_word_ids,
+                deck_field_maps=index.deck_field_maps,
+                cross_notetype=cross_nt,
+                allowed_cross_ords=cross_ords,
+            )
+        finally:
+            self._in_auto_suspend = False
+
+        if suspended:
+            self._remember_undo(col, profile, "auto_suspend_sync", suspended)
+            try:
+                self.mw.reset()
+            except Exception:
+                pass
+            self._notify_status_changed()
+            noun = "card" if len(suspended) == 1 else "cards"
+            self.notify_after_sync(
+                f"Jiten: Suspended {len(suspended):,} duplicate new {noun} in other decks after sync.",
+                5500,
+            )
+        return suspended
+
+    def drain_pending_sync_catchup(self) -> list[int]:
+        """Processes incoming remote reviews that arrived during a previous closing sync."""
+        if self.anki_closing():
+            return []
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return []
+        settings = self.get_settings()
+        if not self._auto_suspend_active(settings):
+            return []
+        profile = self.get_profile_name()
+        pending = self._get_pending_sync_cids(profile)
+        if not pending:
+            return []
+        suspended = self._run_sync_duplicate_catchup(col, settings, profile, pending)
+        self._set_pending_sync_cids(profile, [])
+        return suspended
+
+    def on_anki_sync_finished(self) -> list[int]:
+        self.invalidate_duplicate_index()
+        window_ms = self._pre_sync_window_ms
+        pre_ids = self._pre_sync_revlog_ids
+        pre_profile = self._pre_sync_profile
+        skip = self._skip_sync_catchup
+        self._pre_sync_window_ms = None
+        self._pre_sync_revlog_ids = None
+        self._pre_sync_profile = ""
+        self._skip_sync_catchup = False
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return []
+        settings = self.get_settings()
+        if not self._auto_suspend_active(settings):
+            return []
+
+        new_cids: list[int] = []
+        seen_cids: set[int] = set()
+        if window_ms is not None and pre_ids is not None:
+            rows = col.db.all(
+                "select id, cid from revlog where id > ? and ease >= 2 and not (type = 3 and factor = 0)",
+                window_ms,
+            )
+            for rid_raw, cid_raw in rows:
+                rid = int(rid_raw)
+                cid = int(cid_raw)
+                if rid in pre_ids or cid <= 0 or cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                new_cids.append(cid)
+
+        profile = pre_profile or self.get_profile_name()
+        if skip or self.anki_closing():
+            if new_cids:
+                existing = self._get_pending_sync_cids(profile)
+                self._set_pending_sync_cids(profile, existing + new_cids)
+            return []
+
+        pending = self._get_pending_sync_cids(profile)
+        if pending:
+            for cid in pending:
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    new_cids.append(cid)
+        suspended = self._run_sync_duplicate_catchup(col, settings, profile, new_cids)
+        if pending:
+            self._set_pending_sync_cids(profile, [])
+        return suspended
 
     def _notify_status_changed(self) -> None:
         if self.on_status_changed is not None:
@@ -406,12 +821,7 @@ class DeckToolsController:
     def on_undo(self, out: Any) -> None:
         op = str(getattr(out, "operation", "") or "")
         counter = int(getattr(out, "counter", -1))
-        if op == "Jiten: Suspend known cards":
-            target_kind = "suspend"
-        elif op in ("Jiten: Revert suspended cards", "Jiten: Unsuspend all jiten::suspended cards"):
-            target_kind = "revert"
-        else:
-            return
+        target_kind = self._undo_kind_for_op(op)
         changed = False
         for entry in self._undo_entries:
             if entry.step != counter or entry.undone or entry.kind != target_kind:
@@ -422,6 +832,13 @@ class DeckToolsController:
                     if self._last_session_batch_id == entry.batch_id:
                         self._last_session_batch_id = None
                 self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+                self.invalidate_duplicate_index()
+            elif entry.kind == "auto_suspend_sync":
+                self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+                self.invalidate_duplicate_index()
+            elif entry.kind == "auto_suspend":
+                self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+                self._review_auto_suspended_cids.difference_update(entry.card_ids)
             else:
                 self.store.add_tracked_suspended_cards(entry.profile, entry.card_ids)
             entry.undone = True
@@ -429,43 +846,62 @@ class DeckToolsController:
         if changed:
             self._notify_status_changed()
 
-    def on_operation_did_execute(self, changes: Any) -> None:
-        if not (getattr(changes, "card", False) or getattr(changes, "note", False)):
-            return
-        if not any(e.undone for e in self._undo_entries):
-            return
+    def on_operation_did_execute(self, changes: Any, handler: Any = None) -> None:
+        is_reviewer_answer = handler is not None and handler is getattr(self.mw, "reviewer", None)
         col = getattr(self.mw, "col", None)
-        if col is None or not hasattr(col, "undo_status"):
-            return
-        status = col.undo_status()
-        if status.undo == "Jiten: Suspend known cards":
-            redo_kind = "suspend"
-        elif status.undo in ("Jiten: Revert suspended cards", "Jiten: Unsuspend all jiten::suspended cards"):
-            redo_kind = "revert"
-        else:
-            redo_kind = ""
-        changed = False
-        if redo_kind:
-            expected_queue = -1 if redo_kind == "suspend" else 0
-            for entry in self._undo_entries:
-                if not entry.undone or entry.kind != redo_kind or not entry.card_ids:
-                    continue
-                queue = col.db.scalar("select queue from cards where id=?", entry.card_ids[0])
-                if queue == expected_queue:
-                    if redo_kind == "suspend":
+        redone_auto_suspend = False
+
+        if (getattr(changes, "card", False) or getattr(changes, "note", False)) and any(
+            e.undone for e in self._undo_entries
+        ):
+            if col is not None and hasattr(col, "undo_status"):
+                status = col.undo_status()
+                redo_kind = self._undo_kind_for_op(str(status.undo or ""))
+                changed = False
+                expected_queue = -1 if redo_kind in ("suspend", "auto_suspend", "auto_suspend_sync") else 0
+                for entry in self._undo_entries:
+                    if not entry.undone or entry.kind != redo_kind or not entry.card_ids:
+                        continue
+                    if redo_kind == "auto_suspend" and (not entry.op_name or status.undo != entry.op_name):
+                        continue
+                    cid0 = entry.card_ids[0]
+                    queue = col.db.scalar("select queue from cards where id=?", cid0)
+                    if queue != expected_queue:
+                        continue
+                    if redo_kind in ("suspend", "auto_suspend_sync"):
                         self.store.add_tracked_suspended_cards(entry.profile, entry.card_ids)
+                    elif redo_kind == "auto_suspend":
+                        self.store.add_tracked_suspended_cards(entry.profile, entry.card_ids)
+                        if getattr(self.mw, "state", None) == "review":
+                            self._review_auto_suspended_cids.update(entry.card_ids)
+                        redone_auto_suspend = True
                     else:
                         self.store.remove_tracked_suspended_cards(entry.profile, entry.card_ids)
+                        self.invalidate_duplicate_index()
                     entry.undone = False
                     entry.step = int(status.last_step)
                     changed = True
-        if not status.redo:
-            self._undo_entries = deque(
-                (e for e in self._undo_entries if not e.undone),
-                maxlen=self._undo_entries.maxlen,
+                if not status.redo:
+                    self._undo_entries = deque(
+                        (e for e in self._undo_entries if not e.undone),
+                        maxlen=self._undo_entries.maxlen,
+                    )
+                if changed:
+                    self._notify_status_changed()
+
+        if (
+            not self._in_auto_suspend
+            and not is_reviewer_answer
+            and not redone_auto_suspend
+            and self._dup_index is not None
+            and (
+                getattr(changes, "note", False)
+                or getattr(changes, "deck", False)
+                or getattr(changes, "notetype", False)
+                or getattr(changes, "card", False)
             )
-        if changed:
-            self._notify_status_changed()
+        ):
+            self.invalidate_duplicate_index()
 
     def _revert_batch(self, batch_id: int) -> RevertResult:
         col = getattr(self.mw, "col", None)
@@ -478,6 +914,7 @@ class DeckToolsController:
         if self._last_session_batch_id == int(batch_id):
             self._last_session_batch_id = None
         if res.unsuspended_count > 0 or res.tags_removed > 0:
+            self.invalidate_duplicate_index()
             try:
                 self.mw.reset()
             except Exception:
@@ -495,6 +932,7 @@ class DeckToolsController:
             self._remember_undo(col, profile, "revert", res.restored_card_ids)
         self._last_session_batch_id = None
         if res.unsuspended_count > 0 or res.tags_removed > 0:
+            self.invalidate_duplicate_index()
             try:
                 self.mw.reset()
             except Exception:

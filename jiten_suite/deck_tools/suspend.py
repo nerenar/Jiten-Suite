@@ -2,17 +2,38 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
-from ..anki_helpers import find_sync_mapping, iter_chunks, safe_deck_and_child_ids
+from ..anki_helpers import (
+    find_sync_mapping,
+    is_cram_filtered_card,
+    iter_chunks,
+    kata_to_hira,
+    safe_deck_and_child_ids,
+)
 from ..card_info.extract import extract_jiten_word_id, extract_word_and_reading
 from ..importer.field_map import note_type_mapping_from_field_map
 from ..settings import Settings
+from ..sync.furigana import furigana_to_reading
 from ..sync.snapshot import SnapshotStore
 
+_KANA_ONLY_RE = re.compile(r"^[\u3040-\u309f\u30a0-\u30ffー・\s]+$")
+_HAS_HIRAGANA_RE = re.compile(r"[\u3041-\u3096]")
+
 SUSPEND_TAG = "jiten::suspended"
+SUSPEND_KNOWN_UNDO_LABEL = "Jiten: Suspend known cards"
+REVERT_SUSPEND_UNDO_LABEL = "Jiten: Revert suspended cards"
+UNSUSPEND_ALL_UNDO_LABEL = "Jiten: Unsuspend all jiten::suspended cards"
+AUTO_SUSPEND_SYNC_UNDO_LABEL = "Jiten: Suspend duplicate new cards"
+AUTO_SUSPEND_SYNC_LOOKBACK_MS = 30 * 86400 * 1000
+_UNTOUCHED_NEW_CARD_SQL = (
+    "and c.odid = 0 and c.queue = 0 and c.type = 0 and c.reps = 0 and c.lapses = 0"
+    " and (c.flags & 7) = 0"
+    " and not exists (select 1 from revlog r where r.cid = c.id)"
+)
 RESOLVED_MATCH_TTL = 30 * 86400.0
 RESOLVED_MISS_TTL = 3 * 86400.0
 
@@ -358,7 +379,7 @@ def apply_suspend_plan(
     if not live_cids:
         return SuspendApplyResult(batch_id=0, suspended_count=0, skipped_count=skipped, tag_added="")
 
-    undo_pos = col.add_custom_undo_entry("Jiten: Suspend known cards") if hasattr(col, "add_custom_undo_entry") else None
+    undo_pos = col.add_custom_undo_entry(SUSPEND_KNOWN_UNDO_LABEL) if hasattr(col, "add_custom_undo_entry") else None
     tag_used = SUSPEND_TAG if add_tag else ""
     try:
         if hasattr(col.sched, "suspend_cards"):
@@ -430,7 +451,7 @@ def revert_suspend_batch(
 
     if live_cids or (tag_added and all_nids):
         undo_pos = (
-            col.add_custom_undo_entry("Jiten: Revert suspended cards")
+            col.add_custom_undo_entry(REVERT_SUSPEND_UNDO_LABEL)
             if hasattr(col, "add_custom_undo_entry")
             else None
         )
@@ -588,7 +609,7 @@ def unsuspend_all_tagged(col: Any, store: SnapshotStore, profile: str) -> Revert
     live_cids, clean_tag_nids, untracked_cards = _collect_unsuspend_all_targets(col, store, profile)
     if live_cids or clean_tag_nids:
         undo_pos = (
-            col.add_custom_undo_entry("Jiten: Unsuspend all jiten::suspended cards")
+            col.add_custom_undo_entry(UNSUSPEND_ALL_UNDO_LABEL)
             if hasattr(col, "add_custom_undo_entry")
             else None
         )
@@ -622,3 +643,553 @@ def unsuspend_all_tagged(col: Any, store: SnapshotStore, profile: str) -> Revert
         tags_removed=len(clean_tag_nids),
         restored_card_ids=list(live_cids),
     )
+
+
+def connected_jiten_deck_ids(
+    col: Any,
+    settings: Settings,
+    imported_store: Any,
+    profile: str,
+) -> set[int]:
+    """Returns all Anki deck IDs (including subdecks) connected to Jiten via Importer or Sync."""
+    if col is None:
+        return set()
+    dids: set[int] = set()
+    if imported_store is not None:
+        for link in imported_store.live_links(profile, col):
+            dids.update(safe_deck_and_child_ids(col, int(link.anki_deck_id)))
+    if settings.sync_enabled:
+        for deck in settings.decks:
+            dids.update(safe_deck_and_child_ids(col, int(deck.deck_id)))
+    return dids
+
+
+def allowed_cross_notetype_ords(col: Any, settings: Settings) -> dict[tuple[int, int], set[int]]:
+    """Returns {(deck_id, mid): {template_ord}} configured in Jiten Sync for cross-notetype matching."""
+    out: dict[tuple[int, int], set[int]] = {}
+    if col is None or not settings.sync_enabled:
+        return out
+    for deck in settings.decks:
+        child_dids = safe_deck_and_child_ids(col, int(deck.deck_id))
+        for mid, mapping in deck.note_types.items():
+            for did in child_dids:
+                out.setdefault((int(did), int(mid)), set()).add(int(mapping.template_ord))
+    return out
+
+
+def _extract_strict_identity_detail(
+    field_names: list[str],
+    field_values: list[str],
+    *,
+    mapping: Any = None,
+    stored_word_id: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int] | None, str, tuple[str, str] | None]:
+    """Returns (jiten_id, word, strict_text_key) for safe duplicate matching."""
+    jiten_id = extract_jiten_word_id(field_values)
+    if jiten_id is None and stored_word_id is not None:
+        jiten_id = stored_word_id
+    word, reading, _parse = extract_word_and_reading(field_names, field_values, mapping=mapping)
+    if (
+        word
+        and not reading
+        and mapping is not None
+        and getattr(mapping, "word_field", "") in field_names
+    ):
+        w_idx = field_names.index(mapping.word_field)
+        raw_word = field_values[w_idx] if w_idx < len(field_values) else ""
+        if "[" in raw_word or "<rt" in raw_word.lower():
+            reading = furigana_to_reading(raw_word)
+    strict_text: tuple[str, str] | None = None
+    if word:
+        norm_reading = kata_to_hira(reading.strip()) if reading else ""
+        if norm_reading and _HAS_HIRAGANA_RE.search(norm_reading):
+            strict_text = (word, norm_reading)
+        elif _KANA_ONLY_RE.match(word) and _HAS_HIRAGANA_RE.search(kata_to_hira(word)):
+            strict_text = (word, kata_to_hira(word))
+    return jiten_id, word, strict_text
+
+
+def extract_strict_duplicate_identity(
+    field_names: list[str],
+    field_values: list[str],
+    *,
+    mapping: Any = None,
+    stored_word_id: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int] | None, tuple[str, str] | None]:
+    """Returns (jiten_id, strict_text_key) for safe automatic duplicate suspension.
+
+    Kanji expressions without a confirmed kana reading return strict_text_key=None so
+    ambiguous homographs are never suspended automatically.
+    """
+    jiten_id, _word, strict_text = _extract_strict_identity_detail(
+        field_names,
+        field_values,
+        mapping=mapping,
+        stored_word_id=stored_word_id,
+    )
+    return jiten_id, strict_text
+
+
+def strict_identities_match(
+    src_id: tuple[int, int] | None,
+    src_text: tuple[str, str] | None,
+    cand_id: tuple[int, int] | None,
+    cand_text: tuple[str, str] | None,
+    *,
+    src_word: str = "",
+    cand_word: str = "",
+    allow_text_fallback: bool = True,
+) -> bool:
+    if src_id is not None and cand_id is not None:
+        if src_id != cand_id:
+            return False
+        if src_word and cand_word and src_word != cand_word:
+            return False
+        if src_text is not None and cand_text is not None and src_text != cand_text:
+            return False
+        return True
+    if not allow_text_fallback:
+        return False
+    return src_text is not None and cand_text is not None and src_text == cand_text
+
+
+@dataclass
+class DuplicateNewCardIndex:
+    deck_ids: frozenset[int] = field(default_factory=frozenset)
+    by_jiten_id: dict[tuple[int, int], list[int]] = field(default_factory=dict)
+    by_text_key: dict[tuple[str, str], list[int]] = field(default_factory=dict)
+    text_key_ids: dict[tuple[str, str], frozenset[tuple[int, int]]] = field(default_factory=dict)
+    note_word_ids: dict[int, tuple[int, int]] = field(default_factory=dict)
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] = field(default_factory=dict)
+
+    def lookup(
+        self,
+        jiten_id: tuple[int, int] | None,
+        strict_text: tuple[str, str] | None,
+    ) -> list[int]:
+        found: list[int] = []
+        seen: set[int] = set()
+        if jiten_id is not None:
+            for cid in self.by_jiten_id.get(jiten_id, ()):
+                if cid not in seen:
+                    seen.add(cid)
+                    found.append(cid)
+        if strict_text is not None:
+            for cid in self.by_text_key.get(strict_text, ()):
+                if cid not in seen:
+                    seen.add(cid)
+                    found.append(cid)
+        return found
+
+
+def _mapping_for_note(
+    col: Any,
+    did: int,
+    mid: int,
+    settings: Settings,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None,
+    children_cache: dict[int, set[int]],
+) -> Any:
+    mapping = None
+    if settings.sync_enabled:
+        _, mapping = find_sync_mapping(col, did, mid, settings, deck_children_cache=children_cache)
+    if mapping is None and deck_field_maps:
+        mapping = note_type_mapping_from_field_map(mid, deck_field_maps.get((int(did), int(mid))))
+    return mapping
+
+
+def build_duplicate_new_card_index(
+    col: Any,
+    deck_ids: set[int],
+    settings: Settings,
+    *,
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
+) -> DuplicateNewCardIndex:
+    """Indexes untouched new cards across Jiten-connected decks for fast review-time lookup."""
+    if col is None or not deck_ids:
+        return DuplicateNewCardIndex()
+    sorted_dids = sorted(int(d) for d in deck_ids if int(d) > 0)
+    if not sorted_dids:
+        return DuplicateNewCardIndex()
+
+    stored_ids = note_word_ids or {}
+    field_cache: dict[int, list[str]] = {}
+    children_cache: dict[int, set[int]] = {}
+    by_jiten_id: dict[tuple[int, int], list[int]] = {}
+    by_text_key: dict[tuple[str, str], list[int]] = {}
+    text_key_ids: dict[tuple[str, str], set[tuple[int, int]]] = {}
+
+    for chunk in iter_chunks(sorted_dids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = col.db.all(
+            f"select c.id, c.nid, c.did, n.mid, n.flds from cards c join notes n on n.id = c.nid"
+            f" where c.did in ({placeholders}) {_UNTOUCHED_NEW_CARD_SQL}",
+            *chunk,
+        )
+        for cid_raw, nid_raw, did_raw, mid_raw, raw_flds in rows:
+            cid = int(cid_raw)
+            nid = int(nid_raw)
+            did = int(did_raw)
+            mid = int(mid_raw)
+            if mid not in field_cache:
+                model = col.models.get(mid)
+                field_cache[mid] = col.models.field_names(model) if model else []
+            fnames = field_cache[mid]
+            if not fnames:
+                continue
+            mapping = _mapping_for_note(col, did, mid, settings, deck_field_maps, children_cache)
+            fvals = str(raw_flds or "").split("\x1f")
+            jiten_id, _word, strict_text = _extract_strict_identity_detail(
+                fnames,
+                fvals,
+                mapping=mapping,
+                stored_word_id=stored_ids.get(nid),
+            )
+            if jiten_id is not None:
+                by_jiten_id.setdefault(jiten_id, []).append(cid)
+            if strict_text is not None:
+                by_text_key.setdefault(strict_text, []).append(cid)
+                if jiten_id is not None:
+                    text_key_ids.setdefault(strict_text, set()).add(jiten_id)
+
+    return DuplicateNewCardIndex(
+        deck_ids=frozenset(sorted_dids),
+        by_jiten_id=by_jiten_id,
+        by_text_key=by_text_key,
+        text_key_ids={k: frozenset(ids) for k, ids in text_key_ids.items()},
+        note_word_ids=dict(stored_ids),
+        deck_field_maps=dict(deck_field_maps or {}),
+    )
+
+
+def max_revlog_id(col: Any) -> int:
+    if col is None:
+        return 0
+    try:
+        return int(col.db.scalar("select coalesce(max(id), 0) from revlog") or 0)
+    except Exception:
+        return 0
+
+
+class _SourceCardIdentity(NamedTuple):
+    nid: int
+    did: int
+    ord_val: int
+    mid: int
+    jiten_id: tuple[int, int] | None
+    word: str
+    strict_text: tuple[str, str] | None
+
+
+def _extract_source_card_identity(
+    col: Any,
+    card: Any,
+    *,
+    settings: Settings,
+    connected_dids: set[int],
+    note_word_ids: dict[int, tuple[int, int]] | None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None,
+    field_cache: dict[int, list[str]],
+    children_cache: dict[int, set[int]],
+) -> _SourceCardIdentity | None:
+    if col is None or card is None or not connected_dids or is_cram_filtered_card(col, card):
+        return None
+    src_did = int(getattr(card, "odid", 0) or getattr(card, "did", 0) or 0)
+    if src_did not in connected_dids:
+        return None
+    src_nid = int(getattr(card, "nid", 0) or 0)
+    src_ord = int(getattr(card, "ord", 0) or 0)
+    if src_nid <= 0:
+        return None
+
+    try:
+        src_note = card.note() if hasattr(card, "note") else col.get_note(src_nid)
+    except Exception:
+        return None
+    src_mid = int(getattr(src_note, "mid", 0) or 0)
+    if src_mid not in field_cache:
+        src_model = col.models.get(src_mid)
+        field_cache[src_mid] = col.models.field_names(src_model) if src_model else []
+    src_fnames = field_cache[src_mid]
+    if not src_fnames:
+        return None
+    src_fvals = list(getattr(src_note, "fields", []) or [])
+    stored_ids = note_word_ids or {}
+    src_mapping = _mapping_for_note(col, src_did, src_mid, settings, deck_field_maps, children_cache)
+    src_id, src_word, src_text = _extract_strict_identity_detail(
+        src_fnames,
+        src_fvals,
+        mapping=src_mapping,
+        stored_word_id=stored_ids.get(src_nid),
+    )
+    if src_id is None and src_text is None:
+        return None
+    return _SourceCardIdentity(
+        nid=src_nid,
+        did=src_did,
+        ord_val=src_ord,
+        mid=src_mid,
+        jiten_id=src_id,
+        word=src_word,
+        strict_text=src_text,
+    )
+
+
+def _collect_duplicate_matches_for_identity(
+    col: Any,
+    src_identity: _SourceCardIdentity,
+    *,
+    settings: Settings,
+    index: DuplicateNewCardIndex,
+    connected_dids: set[int],
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
+    cross_notetype: bool = False,
+    allowed_cross_ords: dict[tuple[int, int], set[int]] | None = None,
+    field_cache: dict[int, list[str]],
+    children_cache: dict[int, set[int]],
+    extra_text_key_ids: dict[tuple[str, str], set[tuple[int, int]]] | None = None,
+    get_skip_cids: Callable[[], set[int]] | None = None,
+) -> tuple[list[int], set[int]]:
+    src_nid, src_did, src_ord, src_mid, src_id, src_word, src_text = src_identity
+    known_ids = set(index.text_key_ids.get(src_text, ())) if src_text is not None else set()
+    if extra_text_key_ids is not None and src_text is not None:
+        known_ids.update(extra_text_key_ids.get(src_text, ()))
+    if src_id is not None:
+        known_ids.add(src_id)
+    allow_text_fallback = src_text is not None and len(known_ids) <= 1
+    candidate_cids = index.lookup(src_id, src_text if allow_text_fallback else None)
+    if not candidate_cids:
+        return [], set()
+
+    stored_ids = note_word_ids or {}
+    cross_ords = allowed_cross_ords or {}
+    matched: list[tuple[int, int, tuple[int, int] | None]] = []
+    for chunk in iter_chunks(candidate_cids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = col.db.all(
+            f"select c.id, c.nid, c.did, c.ord, n.mid, n.flds from cards c join notes n on n.id = c.nid"
+            f" where c.id in ({placeholders}) {_UNTOUCHED_NEW_CARD_SQL}",
+            *chunk,
+        )
+        for cid_raw, nid_raw, did_raw, ord_raw, mid_raw, raw_flds in rows:
+            cid = int(cid_raw)
+            nid = int(nid_raw)
+            did = int(did_raw)
+            ord_val = int(ord_raw)
+            mid = int(mid_raw)
+            if nid == src_nid or did == src_did or did not in connected_dids:
+                continue
+            if mid == src_mid:
+                if ord_val != src_ord:
+                    continue
+            else:
+                if not cross_notetype:
+                    continue
+                allowed_ords = cross_ords.get((did, mid), {0})
+                if ord_val not in allowed_ords:
+                    continue
+            if mid not in field_cache:
+                model = col.models.get(mid)
+                field_cache[mid] = col.models.field_names(model) if model else []
+            fnames = field_cache[mid]
+            if not fnames:
+                continue
+            cand_mapping = _mapping_for_note(col, did, mid, settings, deck_field_maps, children_cache)
+            fvals = str(raw_flds or "").split("\x1f")
+            cand_id, cand_word, cand_text = _extract_strict_identity_detail(
+                fnames,
+                fvals,
+                mapping=cand_mapping,
+                stored_word_id=stored_ids.get(nid),
+            )
+            if strict_identities_match(
+                src_id,
+                src_text,
+                cand_id,
+                cand_text,
+                src_word=src_word,
+                cand_word=cand_word,
+                allow_text_fallback=allow_text_fallback,
+            ):
+                matched.append((cid, nid, cand_id))
+
+    if src_id is None:
+        live_ids = {cand_id for _cid, _nid, cand_id in matched if cand_id is not None}
+        if len(live_ids) > 1:
+            return [], set()
+
+    if matched and get_skip_cids is not None:
+        skip_cids = get_skip_cids()
+        if skip_cids:
+            matched = [item for item in matched if item[0] not in skip_cids]
+
+    return [cid for cid, _nid, _cand_id in matched], {nid for _cid, nid, _cand_id in matched}
+
+
+def _apply_suspend_and_tag(col: Any, valid_cids: list[int], valid_nids: set[int]) -> None:
+    if hasattr(col.sched, "suspend_cards"):
+        col.sched.suspend_cards(valid_cids)
+    else:
+        col.sched.suspendCards(valid_cids)
+    sorted_nids = sorted(valid_nids)
+    if sorted_nids:
+        if hasattr(col.tags, "bulk_add"):
+            col.tags.bulk_add(sorted_nids, SUSPEND_TAG)
+        else:
+            for nid in sorted_nids:
+                note = col.get_note(nid)
+                note.add_tag(SUSPEND_TAG)
+                col.update_note(note)
+
+
+def suspend_duplicate_new_cards_for_review(
+    col: Any,
+    store: SnapshotStore,
+    profile: str,
+    card: Any,
+    *,
+    settings: Settings,
+    index: DuplicateNewCardIndex,
+    connected_dids: set[int],
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
+    cross_notetype: bool = False,
+    allowed_cross_ords: dict[tuple[int, int], set[int]] | None = None,
+) -> list[int]:
+    """Suspends untouched duplicate new cards in other Jiten decks and merges into the review undo step."""
+    field_cache: dict[int, list[str]] = {}
+    children_cache: dict[int, set[int]] = {}
+    src_identity = _extract_source_card_identity(
+        col,
+        card,
+        settings=settings,
+        connected_dids=connected_dids,
+        note_word_ids=note_word_ids,
+        deck_field_maps=deck_field_maps,
+        field_cache=field_cache,
+        children_cache=children_cache,
+    )
+    if src_identity is None:
+        return []
+    valid_cids, valid_nids = _collect_duplicate_matches_for_identity(
+        col,
+        src_identity,
+        settings=settings,
+        index=index,
+        connected_dids=connected_dids,
+        note_word_ids=note_word_ids,
+        deck_field_maps=deck_field_maps,
+        cross_notetype=cross_notetype,
+        allowed_cross_ords=allowed_cross_ords,
+        field_cache=field_cache,
+        children_cache=children_cache,
+        get_skip_cids=lambda: store.list_tracked_suspended_cards(profile),
+    )
+    if not valid_cids:
+        return []
+
+    prev_step = int(col.undo_status().last_step) if hasattr(col, "undo_status") else None
+    try:
+        _apply_suspend_and_tag(col, valid_cids, valid_nids)
+    finally:
+        if prev_step is not None and prev_step > 0 and hasattr(col, "merge_undo_entries"):
+            col.merge_undo_entries(prev_step)
+
+    store.add_tracked_suspended_cards(profile, valid_cids)
+    return valid_cids
+
+
+def suspend_duplicate_new_cards_for_sync(
+    col: Any,
+    store: SnapshotStore,
+    profile: str,
+    reviewed_cids: list[int],
+    *,
+    settings: Settings,
+    index: DuplicateNewCardIndex,
+    connected_dids: set[int],
+    note_word_ids: dict[int, tuple[int, int]] | None = None,
+    deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
+    cross_notetype: bool = False,
+    allowed_cross_ords: dict[tuple[int, int], set[int]] | None = None,
+) -> list[int]:
+    """Suspends untouched duplicate new cards for newly synced remote reviews in one undo entry."""
+    if col is None or not reviewed_cids or not connected_dids:
+        return []
+    field_cache: dict[int, list[str]] = {}
+    children_cache: dict[int, set[int]] = {}
+    batch_identities: list[_SourceCardIdentity] = []
+    batch_text_key_ids: dict[tuple[str, str], set[tuple[int, int]]] = {}
+
+    for raw_cid in reviewed_cids:
+        cid = int(raw_cid or 0)
+        if cid <= 0:
+            continue
+        try:
+            card = col.get_card(cid)
+        except Exception:
+            continue
+        if int(getattr(card, "reps", 0) or 0) <= 0 or int(getattr(card, "type", 0) or 0) == 0:
+            continue
+        ident = _extract_source_card_identity(
+            col,
+            card,
+            settings=settings,
+            connected_dids=connected_dids,
+            note_word_ids=note_word_ids,
+            deck_field_maps=deck_field_maps,
+            field_cache=field_cache,
+            children_cache=children_cache,
+        )
+        if ident is None:
+            continue
+        batch_identities.append(ident)
+        if ident.strict_text is not None and ident.jiten_id is not None:
+            batch_text_key_ids.setdefault(ident.strict_text, set()).add(ident.jiten_id)
+
+    tracked_cache: list[set[int] | None] = [None]
+
+    def _get_skip_cids() -> set[int]:
+        if tracked_cache[0] is None:
+            tracked_cache[0] = store.list_tracked_suspended_cards(profile)
+        return tracked_cache[0]
+
+    seen_cids: set[int] = set()
+    valid_cids: list[int] = []
+    valid_nids: set[int] = set()
+    for ident in batch_identities:
+        matched_cids, matched_nids = _collect_duplicate_matches_for_identity(
+            col,
+            ident,
+            settings=settings,
+            index=index,
+            connected_dids=connected_dids,
+            note_word_ids=note_word_ids,
+            deck_field_maps=deck_field_maps,
+            cross_notetype=cross_notetype,
+            allowed_cross_ords=allowed_cross_ords,
+            field_cache=field_cache,
+            children_cache=children_cache,
+            extra_text_key_ids=batch_text_key_ids,
+            get_skip_cids=_get_skip_cids,
+        )
+        for m_cid in matched_cids:
+            if m_cid not in seen_cids:
+                seen_cids.add(m_cid)
+                valid_cids.append(m_cid)
+        valid_nids.update(matched_nids)
+
+    if not valid_cids:
+        return []
+
+    pos = col.add_custom_undo_entry(AUTO_SUSPEND_SYNC_UNDO_LABEL) if hasattr(col, "add_custom_undo_entry") else None
+    try:
+        _apply_suspend_and_tag(col, valid_cids, valid_nids)
+    finally:
+        if pos is not None and hasattr(col, "merge_undo_entries"):
+            col.merge_undo_entries(pos)
+
+    store.add_tracked_suspended_cards(profile, valid_cids)
+    return valid_cids

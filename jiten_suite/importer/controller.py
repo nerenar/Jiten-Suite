@@ -30,6 +30,7 @@ from .field_map import list_anki_notetypes
 from .importer import (
     ImportResult,
     import_apkg_into_collection,
+    query_new_card_note_order,
     register_deck_with_sync,
     remove_temp_file,
     validate_apkg_bytes,
@@ -500,6 +501,7 @@ class ImporterController:
         media_list_status: int | None = None,
         link_media_deck: bool = True,
         unique_word_count: int = 0,
+        word_count: int = 0,
         children_deck_count: int = 0,
         target_notetype_id: int | None = None,
         custom_field_map: dict[str, str] | None = None,
@@ -633,6 +635,20 @@ class ImporterController:
                             added_note_hashes=result.added_note_hashes,
                             added_note_word_ids=result.added_note_word_ids,
                         )
+                        added_order = query_new_card_note_order(
+                            self.mw.col,
+                            result.primary_deck_id,
+                            result.added_note_ids,
+                        )
+                        if prior_for_deck is None:
+                            expected_order = added_order
+                        elif prior_for_deck.expected_new_order:
+                            seen_order = set(prior_for_deck.expected_new_order)
+                            expected_order = list(prior_for_deck.expected_new_order) + [
+                                nid for nid in added_order if nid not in seen_order
+                            ]
+                        else:
+                            expected_order = []
                         link_notetype_id = int(target_notetype_id) if (use_custom_notetype and target_notetype_id) else None
                         link_field_map = dict(saved_custom_map) if use_custom_notetype else {}
                         if should_record_study:
@@ -645,6 +661,7 @@ class ImporterController:
                                 jiten_unique_word_count=max(0, int(unique_word_count or 0)),
                                 ignore_updates=bool(prior.ignore_updates) if prior else False,
                                 imported_note_ids=tracking.note_ids,
+                                expected_new_order=expected_order,
                                 imported_word_keys=tracking.word_keys,
                                 imported_note_hashes=tracking.note_hashes,
                                 study_deck_id=int(study_deck_id or 0),
@@ -663,11 +680,13 @@ class ImporterController:
                                 imported_at=utc_now_iso(),
                                 download_payload=None if is_media_study_deck else dict(payload),
                                 jiten_unique_word_count=0 if is_media_study_deck else max(0, int(unique_word_count or 0)),
+                                jiten_word_count=0 if is_media_study_deck else max(0, int(word_count or 0)),
                                 jiten_children_count=0 if is_media_study_deck else max(0, int(children_deck_count or 0)),
                                 dismissed_unique_word_count=None,
                                 dismissed_children_count=None,
                                 ignore_updates=bool(prior.ignore_updates) if prior else False,
                                 imported_note_ids=tracking.note_ids,
+                                expected_new_order=expected_order,
                                 imported_word_keys=tracking.word_keys,
                                 imported_note_hashes=tracking.note_hashes,
                                 target_notetype_id=link_notetype_id,

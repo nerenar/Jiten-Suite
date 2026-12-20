@@ -943,6 +943,31 @@ class SettingsDialog(QDialog):
         box_layout.addWidget(self.dt_status_label)
         body_layout.addWidget(box)
 
+        dup_box = QGroupBox("Duplicate new cards")
+        dup_layout = QVBoxLayout(dup_box)
+        dup_layout.setSpacing(6)
+        self.dt_auto_suspend_dups_check = QCheckBox("Automatically suspend duplicate new cards when reviewing")
+        self.dt_auto_suspend_dups_check.setToolTip(
+            "Suspends duplicate new cards in other Jiten-connected decks after non-Again reviews or AnkiWeb sync. "
+            "Undo with Ctrl+Z or Unsuspend all."
+        )
+        self.dt_auto_suspend_dups_check.toggled.connect(self._update_dt_auto_suspend_controls)
+        dup_layout.addWidget(self.dt_auto_suspend_dups_check)
+
+        self.dt_auto_suspend_cross_wrap = QWidget()
+        cross_layout = QHBoxLayout(self.dt_auto_suspend_cross_wrap)
+        cross_layout.setContentsMargins(18, 0, 0, 0)
+        cross_layout.setSpacing(6)
+        self.dt_auto_suspend_cross_check = QCheckBox("Also match across different note types")
+        self.dt_auto_suspend_cross_check.setToolTip(
+            "By default, only the same note type and card template match."
+        )
+        cross_layout.addWidget(self.dt_auto_suspend_cross_check)
+        cross_layout.addStretch(1)
+        self.dt_auto_suspend_cross_wrap.setVisible(False)
+        dup_layout.addWidget(self.dt_auto_suspend_cross_wrap)
+        body_layout.addWidget(dup_box)
+
         reorder_box = QGroupBox("Reorder new cards by Jiten frequency")
         reorder_layout = QVBoxLayout(reorder_box)
         reorder_layout.setSpacing(6)
@@ -1009,6 +1034,9 @@ class SettingsDialog(QDialog):
 
     def _on_dt_module_toggled(self, enabled: bool) -> None:
         self.dt_body.setEnabled(enabled)
+
+    def _update_dt_auto_suspend_controls(self, enabled: bool) -> None:
+        self.dt_auto_suspend_cross_wrap.setVisible(bool(enabled))
 
     def _confirm_save_before_action(self, action_name: str) -> bool:
         """Prompts before saving unsaved Settings changes so action buttons never silently commit edits."""
@@ -1415,6 +1443,9 @@ class SettingsDialog(QDialog):
         self.dt_mature_check.setChecked(dt.suspend_include_mature)
         self.dt_blacklisted_check.setChecked(dt.suspend_include_blacklisted)
         self.dt_young_check.setChecked(dt.suspend_include_young)
+        self.dt_auto_suspend_dups_check.setChecked(dt.auto_suspend_duplicates)
+        self.dt_auto_suspend_cross_check.setChecked(dt.auto_suspend_cross_notetype)
+        self._update_dt_auto_suspend_controls(dt.auto_suspend_duplicates)
         self._refresh_dt_status()
 
         self._update_key_hint()
@@ -1509,6 +1540,8 @@ class SettingsDialog(QDialog):
             suspend_include_mature=self.dt_mature_check.isChecked(),
             suspend_include_blacklisted=self.dt_blacklisted_check.isChecked(),
             suspend_include_young=self.dt_young_check.isChecked(),
+            auto_suspend_duplicates=self.dt_auto_suspend_dups_check.isChecked(),
+            auto_suspend_cross_notetype=self.dt_auto_suspend_cross_check.isChecked(),
         )
         return Settings(
             api_key=self.key_edit.text().strip(),
@@ -1909,7 +1942,11 @@ class SettingsDialog(QDialog):
                 label = "Missing deck" if len(meta["missing_decks"]) == 1 else "Missing decks"
                 lines.append(f"{label}: " + ", ".join(meta["missing_decks"]) + ".")
             if meta.get("unmapped_note_types"):
-                lines.append("Note types not synced (Edit deck to include): " + ", ".join(meta["unmapped_note_types"]) + ".")
+                lines.append(
+                    "Note types not synced (click Edit… under Decks to sync to include): "
+                    + ", ".join(meta["unmapped_note_types"])
+                    + "."
+                )
             for problem in meta.get("config_problems") or []:
                 lines.insert(0, "⚠ " + problem)
             if meta.get("shared_cards"):

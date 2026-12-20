@@ -896,6 +896,173 @@ class MediaClientTests(unittest.TestCase):
         payload = build_preset_payload("importer_prefs", authenticated=True, prefs=prefs)
         self.assertEqual(payload["order"], DEFAULT_ORDER)
 
+    def test_word_count_and_expected_new_order_tracking_roundtrip_and_query(self):
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.importer import query_new_card_note_order
+        from jiten_suite.importer.updater import DeckUpdateResult, merge_link_after_update
+
+        link = ImportedDeckLink(
+            anki_deck_id=10,
+            jiten_deck_id=42,
+            anki_deck_name="Frieren",
+            jiten_unique_word_count=3200,
+            jiten_word_count=14500,
+            imported_note_ids=[1, 2, 3],
+            expected_new_order=[2, 1, 3],
+        )
+        restored = ImportedDeckLink.from_dict(link.to_dict())
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertEqual(restored.jiten_word_count, 14500)
+        self.assertEqual(restored.expected_new_order, [2, 1, 3])
+
+        # merge_link_after_update updates jiten_word_count, drops removed IDs, and appends new IDs.
+        updated = merge_link_after_update(
+            restored,
+            DeckUpdateResult(added_note_ids=[4, 5], removed_note_ids=[1]),
+            unique_word_count=3210,
+            word_count=14600,
+            children_deck_count=2,
+            imported_at="2026-12-19T20:00:00Z",
+        )
+        self.assertEqual(updated.jiten_word_count, 14600)
+        self.assertEqual(updated.expected_new_order, [2, 3, 4, 5])
+
+        # Unavailable word_count (0 from fallback stub) preserves prior jiten_word_count.
+        preserved = merge_link_after_update(
+            updated,
+            DeckUpdateResult(),
+            unique_word_count=3210,
+            word_count=0,
+            children_deck_count=2,
+            imported_at="2026-12-19T20:05:00Z",
+        )
+        self.assertEqual(preserved.jiten_word_count, 14600)
+
+        # Legacy link without expected_new_order keeps expected_new_order empty on update.
+        legacy = ImportedDeckLink(
+            anki_deck_id=10,
+            jiten_deck_id=42,
+            anki_deck_name="Legacy",
+            imported_note_ids=[1, 2],
+        )
+        legacy_updated = merge_link_after_update(
+            legacy,
+            DeckUpdateResult(added_note_ids=[3]),
+            unique_word_count=100,
+            word_count=500,
+            children_deck_count=0,
+            imported_at="2026-12-19T20:00:00Z",
+        )
+        self.assertEqual(legacy_updated.jiten_word_count, 500)
+        self.assertEqual(legacy_updated.expected_new_order, [])
+
+        # Real Anki Collection: query_new_card_note_order follows due order, keeps suspended New cards, skips reviewed.
+        import os
+        import tempfile
+
+        try:
+            from anki.collection import Collection
+        except Exception:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            col = Collection(os.path.join(tmp, "col.anki2"))
+            try:
+                model = col.models.by_name("Basic")
+                did = int(col.decks.id("OrderTest"))
+                nids: list[int] = []
+                cids: list[int] = []
+                for idx in range(5):
+                    n = col.new_note(model)
+                    n["Front"], n["Back"] = f"w{idx}", f"b{idx}"
+                    col.add_note(n, did)
+                    nids.append(int(n.id))
+                    cids.append(int(n.cards()[0].id))
+                # Reposition nids[2] before nids[0], suspend New nids[3] at due=4, mark nids[4] reviewed (type=2).
+                col.db.execute("update cards set due = 1 where id = ?", cids[2])
+                col.db.execute("update cards set due = 5 where id = ?", cids[0])
+                col.db.execute("update cards set due = 3 where id = ?", cids[1])
+                col.db.execute("update cards set due = 4 where id = ?", cids[3])
+                col.sched.suspend_cards([cids[3]])
+                col.db.execute("update cards set type = 2, queue = 2, reps = 1 where id = ?", cids[4])
+                self.assertEqual(
+                    query_new_card_note_order(col, did, nids),
+                    [nids[2], nids[1], nids[3], nids[0]],
+                )
+
+                # Real apply_deck_update + merge_link_after_update:
+                # 1) Untouched deck [A=100, B=101, C=102] gets D with lower due -> records actual [D, A, B, C].
+                from jiten_suite.importer.updater import IncomingNote, apply_deck_update, plan_deck_update
+
+                did2 = int(col.decks.id("OrderUpdate"))
+                base_nids: list[int] = []
+                for idx, w in enumerate(("猫", "犬", "鳥")):
+                    n = col.new_note(model)
+                    n["Front"], n["Back"] = w, f"m{idx}"
+                    col.add_note(n, did2)
+                    base_nids.append(int(n.id))
+                    col.db.execute("update cards set due = ? where nid = ?", 100 + idx, int(n.id))
+                link2 = ImportedDeckLink(
+                    anki_deck_id=did2,
+                    jiten_deck_id=77,
+                    anki_deck_name="OrderUpdate",
+                    imported_note_ids=list(base_nids),
+                    expected_new_order=list(base_nids),
+                )
+                inc_notes = [
+                    IncomingNote("Basic", ["Front", "Back"], {"Front": w, "Back": "m"}, [], w, "", text_key=f"txt:{w}\x1f")
+                    for w in ("猫", "犬", "鳥", "魚")
+                ]
+                plan = plan_deck_update(col, link2, inc_notes)
+                res = apply_deck_update(col, plan, remove_unstudied=False)
+                self.assertEqual(len(res.added_note_ids), 1)
+                d_nid = res.added_note_ids[0]
+                # If Anki assigned D a lower due than 100, actual_new_order puts D first; verify both match.
+                self.assertIsNotNone(res.actual_new_order)
+                merged_untouched = merge_link_after_update(
+                    link2, res, unique_word_count=4, word_count=40, children_deck_count=0, imported_at="2026-12-19T20:10:00Z"
+                )
+                self.assertEqual(merged_untouched.expected_new_order, res.actual_new_order)
+                self.assertEqual(merged_untouched.expected_new_order[0], d_nid)
+
+                # 2) Suspended New card A (at due=100) stays in exact due order when new card E (due<100) is added,
+                #    while reviewed card C (type=2) is cleanly dropped.
+                a_cid = int(col.db.scalar("select id from cards where nid = ?", base_nids[0]))
+                c_cid = int(col.db.scalar("select id from cards where nid = ?", base_nids[2]))
+                col.sched.suspend_cards([a_cid])
+                col.db.execute("update cards set type = 2, queue = 2, reps = 1 where id = ?", c_cid)
+                inc_notes_susp = inc_notes + [
+                    IncomingNote("Basic", ["Front", "Back"], {"Front": "山", "Back": "m"}, [], "山", "", text_key="txt:山\x1f")
+                ]
+                plan_susp = plan_deck_update(col, merged_untouched, inc_notes_susp)
+                res_susp = apply_deck_update(col, plan_susp, remove_unstudied=False)
+                e_nid = res_susp.added_note_ids[0]
+                merged_susp = merge_link_after_update(
+                    merged_untouched, res_susp, unique_word_count=5, word_count=50, children_deck_count=0, imported_at="2026-12-19T20:12:00Z"
+                )
+                self.assertEqual(merged_susp.expected_new_order, [d_nid, e_nid, base_nids[0], base_nids[1]])
+                self.assertNotIn(base_nids[2], merged_susp.expected_new_order)
+                col.sched.unsuspend_cards([a_cid])
+                self.assertEqual(
+                    query_new_card_note_order(col, did2, merged_susp.expected_new_order),
+                    merged_susp.expected_new_order,
+                )
+
+                # 3) Manually reordered deck [B, A] gets F -> preserves old expected_new_order (does NOT adopt manual order).
+                col.db.execute("update cards set due = 1 where nid = ?", base_nids[1])
+                col.db.execute("update cards set due = 2 where nid = ?", base_nids[0])
+                inc_notes2 = inc_notes_susp + [
+                    IncomingNote("Basic", ["Front", "Back"], {"Front": "花", "Back": "m"}, [], "花", "", text_key="txt:花\x1f")
+                ]
+                plan2 = plan_deck_update(col, merged_susp, inc_notes2)
+                res2 = apply_deck_update(col, plan2, remove_unstudied=False)
+                merged_manual = merge_link_after_update(
+                    merged_susp, res2, unique_word_count=6, word_count=60, children_deck_count=0, imported_at="2026-12-19T20:15:00Z"
+                )
+                self.assertEqual(merged_manual.expected_new_order, merged_susp.expected_new_order)
+            finally:
+                col.close()
+
 
 if __name__ == "__main__":
     unittest.main()

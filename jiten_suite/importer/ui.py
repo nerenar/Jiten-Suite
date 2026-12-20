@@ -2575,6 +2575,7 @@ class ImporterDialog(QDialog):
                 study_deck_id=study_id,
                 link_media_deck=linkable,
                 unique_word_count=self._selected_target.unique_word_count,
+                word_count=self._selected_target.word_count,
                 children_deck_count=self._selected_target.children_deck_count,
                 **nt_kwargs,
             )
@@ -2590,6 +2591,7 @@ class ImporterDialog(QDialog):
                 on_progress,
                 on_done,
                 unique_word_count=self._selected_target.unique_word_count,
+                word_count=self._selected_target.word_count,
                 children_deck_count=self._selected_target.children_deck_count,
                 **nt_kwargs,
             )

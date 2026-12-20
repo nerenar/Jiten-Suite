@@ -32,7 +32,14 @@ from .field_map import (
     sync_fields_from_field_map,
     validate_saved_field_map,
 )
-from .importer import ImportResult, ImportValidationError, _clean_deck_segment, remove_temp_file, validate_apkg_bytes
+from .importer import (
+    ImportResult,
+    ImportValidationError,
+    _clean_deck_segment,
+    query_new_card_note_order,
+    remove_temp_file,
+    validate_apkg_bytes,
+)
 
 # Fields Jiten .apkg exports always leave empty. If any of these has content on a New card,
 # treat the note as user-enriched (e.g. Yomitan audio/image) and never auto-remove it.
@@ -184,6 +191,7 @@ class DeckUpdatePlan:
     jiten_deck_id: int
     jiten_title: str = ""
     jiten_unique_word_count: int | None = None
+    jiten_word_count: int | None = None
     jiten_children_count: int | None = None
     to_add: list[IncomingNote] = field(default_factory=list)
     to_remove: list[RemovableNote] = field(default_factory=list)
@@ -195,6 +203,7 @@ class DeckUpdatePlan:
     missing_custom_notetype: bool = False
     incoming_total: int = 0
     deck_total_notes: int = 0
+    expected_new_order: list[int] = field(default_factory=list)
 
     @property
     def has_changes(self) -> bool:
@@ -210,6 +219,7 @@ class DeckUpdateResult:
     removed_note_ids: list[int] = field(default_factory=list)
     removed_word_keys: list[str] = field(default_factory=list)
     skipped_remove_count: int = 0
+    actual_new_order: list[int] | None = None
 
     def summary(self, deck_name: str = "") -> str:
         parts: list[str] = []
@@ -466,6 +476,7 @@ def plan_deck_update(
     settings: Settings | None = None,
     jiten_title: str = "",
     jiten_unique_word_count: int | None = None,
+    jiten_word_count: int | None = None,
     jiten_children_count: int | None = None,
 ) -> DeckUpdatePlan:
     deck = col.decks.get(int(link.anki_deck_id), default=False)
@@ -651,6 +662,9 @@ def plan_deck_update(
         jiten_unique_word_count=(
             max(0, int(jiten_unique_word_count)) if jiten_unique_word_count is not None else None
         ),
+        jiten_word_count=(
+            max(0, int(jiten_word_count)) if jiten_word_count is not None else None
+        ),
         jiten_children_count=(
             max(0, int(jiten_children_count)) if jiten_children_count is not None else None
         ),
@@ -664,6 +678,7 @@ def plan_deck_update(
         missing_custom_notetype=missing_custom_notetype,
         incoming_total=len(incoming_notes),
         deck_total_notes=len(notes_by_id),
+        expected_new_order=list(link.expected_new_order),
     )
 
 
@@ -848,6 +863,12 @@ def apply_deck_update(
         if undo_pos is not None and hasattr(col, "merge_undo_entries"):
             col.merge_undo_entries(undo_pos)
 
+    actual_new_order: list[int] | None = None
+    if plan.expected_new_order and hasattr(col, "db"):
+        removed_set = set(removed_note_ids)
+        candidate_nids = [nid for nid in plan.expected_new_order if nid not in removed_set] + added_note_ids
+        actual_new_order = query_new_card_note_order(col, plan.anki_deck_id, candidate_nids)
+
     return DeckUpdateResult(
         added_note_ids=added_note_ids,
         added_word_keys=added_word_keys,
@@ -856,6 +877,7 @@ def apply_deck_update(
         removed_note_ids=removed_note_ids,
         removed_word_keys=removed_word_keys,
         skipped_remove_count=skipped_remove,
+        actual_new_order=actual_new_order,
     )
 
 
@@ -929,6 +951,7 @@ def merge_link_after_update(
     result: DeckUpdateResult,
     *,
     unique_word_count: int | None,
+    word_count: int | None = None,
     children_deck_count: int | None,
     imported_at: str,
     download_payload: dict[str, Any] | None = None,
@@ -943,6 +966,22 @@ def merge_link_after_update(
         removed_note_ids=result.removed_note_ids,
         removed_word_keys=result.removed_word_keys,
     )
+    expected_order: list[int] = []
+    if link.expected_new_order:
+        removed_set = set(result.removed_note_ids)
+        prior_kept = [nid for nid in link.expected_new_order if nid not in removed_set]
+        if result.actual_new_order is not None:
+            added_set = set(result.added_note_ids)
+            actual_existing = [nid for nid in result.actual_new_order if nid not in added_set]
+            actual_existing_set = set(actual_existing)
+            expected_existing = [nid for nid in prior_kept if nid in actual_existing_set]
+            if actual_existing == expected_existing:
+                expected_order = list(result.actual_new_order)
+            else:
+                expected_order = prior_kept
+        else:
+            seen = set(prior_kept)
+            expected_order = prior_kept + [nid for nid in result.added_note_ids if nid > 0 and nid not in seen]
 
     return ImportedDeckLink(
         anki_deck_id=link.anki_deck_id,
@@ -956,6 +995,11 @@ def merge_link_after_update(
             if unique_word_count is not None
             else link.jiten_unique_word_count
         ),
+        jiten_word_count=(
+            0
+            if link.is_study_deck
+            else (int(word_count) if (word_count is not None and int(word_count) > 0) else link.jiten_word_count)
+        ),
         jiten_children_count=(
             max(0, int(children_deck_count))
             if children_deck_count is not None
@@ -965,6 +1009,7 @@ def merge_link_after_update(
         dismissed_children_count=None,
         ignore_updates=link.ignore_updates,
         imported_note_ids=tracking.note_ids,
+        expected_new_order=expected_order,
         imported_word_keys=tracking.word_keys,
         imported_note_hashes=tracking.note_hashes,
         study_deck_id=link.study_deck_id,

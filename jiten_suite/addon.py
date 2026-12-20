@@ -17,7 +17,7 @@ from aqt.operations import QueryOp
 from aqt.qt import QAction, QDesktopServices, QMenu, QUrl
 from aqt.utils import tooltip
 
-from .anki_helpers import safe_deck_and_child_ids
+from .anki_helpers import is_cram_filtered_card, safe_deck_and_child_ids
 from .card_info.controller import CardInfoController
 from .client import JitenClient, JitenError, address_problem
 from .coverage.cache import CacheStore
@@ -31,7 +31,12 @@ from .sync.auto import AutoSync
 from .sync.backup import AutoBackup, profile_backup_dir
 from .sync.collect import prune_missing_decks
 from .sync.snapshot import SnapshotStore
-from .sync.sync import PushResult, SyncRunner
+from .sync.sync import (
+    PushResult,
+    SyncRunner,
+    consume_new_unmapped_note_types,
+    format_unmapped_note_types_notice,
+)
 
 ADDON = __name__.split(".")[0]
 PACKAGE_DIR = os.path.dirname(__file__)
@@ -66,6 +71,8 @@ _profile_gen: int = 0
 _uninstalling: bool = False
 _preview_settings: Settings | None = None
 _card_info_active: bool = False
+_auto_suspend_active: bool = False
+_cram_answer_cids: set[int] = set()
 _deck_render_hook: Callable[..., Any] | None = None
 _sync_dirty: bool = False
 _sync_dirty_gen: int = 0
@@ -73,8 +80,11 @@ _last_anki_sync_finished: float = 0.0
 
 
 def _sync_hot_hook_flags(settings: Settings) -> None:
-    global _card_info_active
+    global _card_info_active, _auto_suspend_active
     _card_info_active = bool(settings.setup_done and settings.card_info.enabled)
+    _auto_suspend_active = bool(
+        settings.setup_done and settings.deck_tools.enabled and settings.deck_tools.auto_suspend_duplicates
+    )
 
 
 class AnkiExecutor:
@@ -170,6 +180,13 @@ def _tip_after_anki_sync(text: str, period: int) -> None:
     _tip(text, period)
 
 
+def _on_anki_sync_will_start() -> None:
+    if _auto is not None:
+        _auto.sync_will_start()
+    if _deck_tools is not None:
+        _deck_tools.on_anki_sync_will_start()
+
+
 def _on_anki_sync_finished() -> None:
     global _last_anki_sync_finished
     _last_anki_sync_finished = time.monotonic()
@@ -177,6 +194,8 @@ def _on_anki_sync_finished() -> None:
         _auto.sync_did_finish()
     if _importer is not None:
         _importer.on_anki_sync_finished()
+    if _deck_tools is not None:
+        _deck_tools.on_anki_sync_finished()
 
 
 def _schedule(ms: int, fn: Callable[[], None]) -> None:
@@ -191,6 +210,14 @@ def _background(
     on_failure: Callable[[Exception], None],
 ) -> None:
     AnkiExecutor(_mw).run(fn, on_success, on_failure, with_collection=False, label=None)
+
+
+def _background_with_collection(
+    fn: Callable[[Any], Any],
+    on_success: Callable[[Any], None],
+    on_failure: Callable[[Exception], None],
+) -> None:
+    AnkiExecutor(_mw).run(fn, on_success, on_failure, with_collection=True, label=None)
 
 
 def load_settings() -> Settings:
@@ -338,17 +365,26 @@ def _on_finished(result: PushResult) -> None:
         _sync_dirty = False
     if result.missing_decks:
         _prune_missing_sync_decks(clear_backoff=False)
-    has_notice = bool(result.unmatched_words or result.config_problems or result.missing_decks)
+    new_unmapped = (
+        consume_new_unmapped_note_types(_store, _profile_name(), result.unmapped_note_types)
+        if (result.ok and result.unmapped_note_types and _store is not None)
+        else []
+    )
+    unmapped_text = format_unmapped_note_types_notice(new_unmapped) if new_unmapped else ""
+    has_notice = bool(result.unmatched_words or result.config_problems or result.missing_decks or unmapped_text)
     if not result.automatic:
         if result.error_kind == "cancelled":
             period = 3500
         elif not result.ok:
             period = 9000
+        elif unmapped_text:
+            period = 9000
         elif result.cards_sent == 0 and not has_notice:
             period = 3500
         else:
             period = 7500 if has_notice else 5500
-        _tip(result.summary(), period)
+        msg = f"{result.summary()} {unmapped_text}" if unmapped_text else result.summary()
+        _tip(msg, period)
     elif not result.ok and result.error_kind == "confirm":
         if "confirm" not in _problems_shown:
             _problems_shown.add("confirm")
@@ -356,12 +392,16 @@ def _on_finished(result: PushResult) -> None:
     elif not result.ok and result.error_kind != "stopped":
         _tip_after_anki_sync(result.summary(), 9000)
     elif result.ok and result.cards_sent:
-        _tip_after_anki_sync(result.summary(), 7000 if has_notice else 5000)
-    elif result.ok and (result.config_problems or result.missing_decks):
+        msg = f"{result.summary()} {unmapped_text}" if unmapped_text else result.summary()
+        _tip_after_anki_sync(msg, 9000 if unmapped_text else (7000 if has_notice else 5000))
+    elif result.ok and (result.config_problems or result.missing_decks or unmapped_text):
         new = set(result.config_problems + result.missing_decks) - _problems_shown
         if new:
             _problems_shown.update(new)
-            _tip_after_anki_sync(result.summary(), 10000)
+            msg = f"{result.summary()} {unmapped_text}" if unmapped_text else result.summary()
+            _tip_after_anki_sync(msg, 10000)
+        elif unmapped_text:
+            _tip_after_anki_sync(f"Jiten Sync: {unmapped_text}", 9000)
     if result.ok and _backup is not None:
         _backup.maybe_run()
     if result.ok and result.cards_sent > 0 and _coverage is not None:
@@ -686,24 +726,43 @@ def _update_toolbar_sync_color(toolbar: Any = None) -> None:
         pass
 
 
-def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, _ease: int) -> None:
+def _on_reviewer_will_answer_card(
+    ease_tuple: tuple[bool, int],
+    _reviewer: Any,
+    card: Any,
+) -> tuple[bool, int]:
+    if _anki_closing() or _mw.col is None or card is None:
+        return ease_tuple
+    cid = int(getattr(card, "id", 0) or 0)
+    if cid > 0:
+        if len(_cram_answer_cids) > 32:
+            _cram_answer_cids.clear()
+        if is_cram_filtered_card(_mw.col, card):
+            _cram_answer_cids.add(cid)
+        else:
+            _cram_answer_cids.discard(cid)
+    return ease_tuple
+
+
+def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, ease: int) -> None:
     global _sync_dirty, _sync_dirty_gen
+    if _anki_closing() or _mw.col is None:
+        return
+    cid = int(getattr(card, "id", 0) or 0) if card is not None else 0
+    was_cram = (cid > 0 and cid in _cram_answer_cids) or is_cram_filtered_card(_mw.col, card)
+    if cid > 0:
+        _cram_answer_cids.discard(cid)
+    if was_cram:
+        return
+    if _auto_suspend_active and _deck_tools is not None:
+        _deck_tools.on_reviewer_did_answer_card(card, ease)
     sync_running = bool(_runner is not None and _runner.running)
-    if (_sync_dirty and not sync_running) or _anki_closing() or _mw.col is None:
+    if _sync_dirty and not sync_running:
         return
     settings = load_settings()
     if not settings.sync_enabled or not settings.api_key or not settings.decks:
         return
-    raw_odid = int(getattr(card, "odid", 0) or 0)
-    raw_did = int(getattr(card, "did", 0) or 0)
-    if raw_odid and raw_did:
-        try:
-            fdeck = _mw.col.decks.get(raw_did, default=False)
-            if isinstance(fdeck, dict) and not fdeck.get("resched", True):
-                return
-        except Exception:
-            pass
-    target_did = raw_odid or raw_did
+    target_did = int(getattr(card, "odid", 0) or getattr(card, "did", 0) or 0)
     if target_did <= 0:
         return
     try:
@@ -840,6 +899,8 @@ def _on_state_change(new_state: str, old_state: str) -> None:
         _card_info.on_state_change(new_state, old_state)
     if _importer is not None:
         _importer.on_state_change(new_state, old_state)
+    if _deck_tools is not None:
+        _deck_tools.on_state_change(new_state, old_state)
 
 
 def _on_deck_browser_render(deck_browser: Any, content: Any) -> None:
@@ -886,13 +947,13 @@ def _on_undo(out: Any) -> None:
         _deck_tools.on_undo(out)
 
 
-def _on_operation_did_execute(changes: Any, _handler: Any) -> None:
+def _on_operation_did_execute(changes: Any, handler: Any) -> None:
     if _anki_closing():
         return
     if _importer is not None:
         _importer.on_operation_did_execute(changes)
     if _deck_tools is not None:
-        _deck_tools.on_operation_did_execute(changes)
+        _deck_tools.on_operation_did_execute(changes, handler)
 
 
 def _on_deck_imported(link: Any) -> None:
@@ -900,6 +961,8 @@ def _on_deck_imported(link: Any) -> None:
         _coverage.on_deck_imported(link)
     if _card_info is not None:
         _card_info.invalidate_note_word_ids()
+    if _deck_tools is not None:
+        _deck_tools.invalidate_duplicate_index()
 
 
 def _on_coverage_refreshed(tab: str, manual: bool) -> None:
@@ -928,6 +991,7 @@ def _on_profile_open() -> None:
     _profile_gen += 1
     _sync_dirty = False
     _last_anki_sync_finished = 0.0
+    _cram_answer_cids.clear()
     _problems_shown.clear()
     _ensure_deck_render_hook_last()
     settings = load_settings()
@@ -962,13 +1026,15 @@ def _on_profile_open() -> None:
 
 
 def _on_profile_close() -> None:
-    global _profile_gen, _preview_settings, _card_info_active, _sync_dirty, _last_anki_sync_finished
+    global _profile_gen, _preview_settings, _card_info_active, _auto_suspend_active, _sync_dirty, _last_anki_sync_finished
     _profile_gen += 1
     _sync_dirty = False
     _last_anki_sync_finished = 0.0
+    _cram_answer_cids.clear()
     _preview_settings = None
     if _uninstalling:
         _card_info_active = False
+        _auto_suspend_active = False
     if _auto is not None:
         _auto.profile_will_close()
     if _coverage is not None:
@@ -1096,10 +1162,12 @@ def setup(mw: Any) -> None:
         on_deck_unlinked=lambda: (
             _coverage.on_deck_unlinked() if _coverage is not None else None,
             _card_info.invalidate_note_word_ids() if _card_info is not None else None,
+            _deck_tools.invalidate_duplicate_index() if _deck_tools is not None else None,
         ),
         on_link_updated=lambda: (
             _coverage.redraw_deck_browser() if _coverage is not None else None,
             _card_info.invalidate_note_word_ids() if _card_info is not None else None,
+            _deck_tools.invalidate_duplicate_index() if _deck_tools is not None else None,
         ),
         get_cached_coverage_deck=lambda jiten_did: (
             _coverage.get_cached_in_anki_deck(jiten_did) if _coverage is not None else None
@@ -1130,7 +1198,10 @@ def setup(mw: Any) -> None:
         anki_closing=_anki_closing,
         open_settings=lambda: open_settings(initial_tab="deck_tools"),
         notify=_tip,
+        notify_after_sync=_tip_after_anki_sync,
+        schedule=_schedule,
         run_background=_background,
+        run_with_collection=_background_with_collection,
         imported_store=imported_store,
         on_update_linked_deck=lambda anki_did: (
             _importer.open_update_dialog(anki_deck_id=anki_did)
@@ -1149,7 +1220,7 @@ def setup(mw: Any) -> None:
         on_status_changed=_refresh_dialog,
     )
 
-    gui_hooks.sync_will_start.append(_safe(_auto.sync_will_start))
+    gui_hooks.sync_will_start.append(_safe(_on_anki_sync_will_start))
     gui_hooks.sync_did_finish.append(_safe(_on_anki_sync_finished))
     gui_hooks.state_did_change.append(_safe(_on_state_change))
     gui_hooks.profile_did_open.append(_safe(_on_profile_open))
@@ -1157,6 +1228,8 @@ def setup(mw: Any) -> None:
     gui_hooks.top_toolbar_did_init_links.append(_safe(_on_toolbar_init))
     if hasattr(gui_hooks, "top_toolbar_did_redraw"):
         gui_hooks.top_toolbar_did_redraw.append(_safe(_update_toolbar_sync_color))
+    if hasattr(gui_hooks, "reviewer_will_answer_card"):
+        gui_hooks.reviewer_will_answer_card.append(_safe_filter(_on_reviewer_will_answer_card))
     if hasattr(gui_hooks, "reviewer_did_answer_card"):
         gui_hooks.reviewer_did_answer_card.append(_safe(_on_reviewer_did_answer_card))
     _deck_render_hook = _safe(_on_deck_browser_render)

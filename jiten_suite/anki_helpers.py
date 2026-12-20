@@ -115,3 +115,18 @@ def find_sync_mapping(
             if did in children:
                 return True, deck_cfg.note_types.get(model_id)
     return False, None
+
+
+def is_cram_filtered_card(col: Any, card: Any) -> bool:
+    """Returns True when a card is in a filtered deck with rescheduling disabled."""
+    if col is None or card is None:
+        return False
+    raw_odid = int(getattr(card, "odid", 0) or 0)
+    raw_did = int(getattr(card, "did", 0) or 0)
+    if not (raw_odid and raw_did):
+        return False
+    try:
+        fdeck = col.decks.get(raw_did, default=False)
+        return isinstance(fdeck, dict) and not fdeck.get("resched", True)
+    except Exception:
+        return False

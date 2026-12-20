@@ -184,11 +184,13 @@ class ImportedDeckLink:
     # Saved download options & baseline stats for detecting and applying Jiten deck updates.
     download_payload: dict[str, Any] | None = None
     jiten_unique_word_count: int = 0
+    jiten_word_count: int = 0
     jiten_children_count: int = 0
     dismissed_unique_word_count: int | None = None
     dismissed_children_count: int | None = None
     ignore_updates: bool = False
     imported_note_ids: list[int] = field(default_factory=list)
+    expected_new_order: list[int] = field(default_factory=list)
     imported_word_keys: list[str] = field(default_factory=list)
     imported_note_hashes: dict[int, str] = field(default_factory=dict)
     study_deck_id: int | None = None
@@ -282,6 +284,8 @@ class ImportedDeckLink:
             out["download_payload"] = dict(self.download_payload)
         if self.jiten_unique_word_count > 0:
             out["jiten_unique_word_count"] = int(self.jiten_unique_word_count)
+        if self.jiten_word_count > 0:
+            out["jiten_word_count"] = int(self.jiten_word_count)
         if self.jiten_children_count > 0:
             out["jiten_children_count"] = int(self.jiten_children_count)
         if self.dismissed_unique_word_count is not None:
@@ -292,6 +296,8 @@ class ImportedDeckLink:
             out["ignore_updates"] = True
         if self.imported_note_ids:
             out["imported_note_ids"] = _clean_int_list(self.imported_note_ids)
+        if self.expected_new_order:
+            out["expected_new_order"] = _clean_int_list(self.expected_new_order)
         if self.imported_word_keys:
             out["imported_word_keys"] = _clean_str_list(self.imported_word_keys)
         if self.imported_note_hashes:
@@ -357,11 +363,13 @@ class ImportedDeckLink:
             imported_at=str(data.get("imported_at") or ""),
             download_payload=payload,
             jiten_unique_word_count=_nonneg_int(data.get("jiten_unique_word_count")),
+            jiten_word_count=0 if study_id is not None else _nonneg_int(data.get("jiten_word_count")),
             jiten_children_count=0 if study_id is not None else _nonneg_int(data.get("jiten_children_count")),
             dismissed_unique_word_count=_opt_nonneg_int(data.get("dismissed_unique_word_count")),
             dismissed_children_count=None if study_id is not None else _opt_nonneg_int(data.get("dismissed_children_count")),
             ignore_updates=bool(data.get("ignore_updates", False)),
             imported_note_ids=_clean_int_list(data.get("imported_note_ids")),
+            expected_new_order=_clean_int_list(data.get("expected_new_order")),
             imported_word_keys=_clean_str_list(data.get("imported_word_keys")),
             imported_note_hashes=_clean_hash_map(data.get("imported_note_hashes")),
             study_deck_id=study_id,

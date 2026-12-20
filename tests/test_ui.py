@@ -1812,6 +1812,35 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.assertEqual(batch_calls, 1)
         self.assertEqual(per_row_calls, 0)
 
+    def test_settings_deck_tools_auto_suspend_toggle_and_roundtrip(self):
+        from jiten_suite.settings import DeckToolsSettings, Settings
+        from jiten_suite.settings_ui import SettingsDialog
+
+        dlg = SettingsDialog(
+            parent=None,
+            col=_DummyCol(),
+            settings=Settings(api_key="test-key-123", deck_tools=DeckToolsSettings()),
+            get_status=lambda: {},
+            on_save=lambda _s: None,
+            on_test=lambda _b, _k, _d: None,
+            on_sync=lambda _f: None,
+        )
+        self.addCleanup(dlg.force_close)
+
+        self.assertFalse(dlg.dt_auto_suspend_dups_check.isChecked())
+        self.assertTrue(dlg.dt_auto_suspend_cross_wrap.isHidden())
+
+        dlg.dt_auto_suspend_dups_check.setChecked(True)
+        self.assertFalse(dlg.dt_auto_suspend_cross_wrap.isHidden())
+        dlg.dt_auto_suspend_cross_check.setChecked(True)
+
+        collected = dlg._collect()
+        self.assertTrue(collected.deck_tools.auto_suspend_duplicates)
+        self.assertTrue(collected.deck_tools.auto_suspend_cross_notetype)
+
+        dlg.dt_auto_suspend_dups_check.setChecked(False)
+        self.assertTrue(dlg.dt_auto_suspend_cross_wrap.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -977,6 +977,39 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.jiten.all_sent_words(), ["犬", "猫"])
         self.assertEqual(result.unmapped_note_types, [])
 
+    def test_unmapped_note_type_notice_warns_once_per_deck_and_type(self):
+        from jiten_suite.sync.sync import (
+            consume_new_unmapped_note_types,
+            format_unmapped_note_types_notice,
+        )
+
+        # First time warns for Mining → Basic.
+        fresh = consume_new_unmapped_note_types(self.store, "User 1", ["Mining → Basic (1 studied card)"])
+        self.assertEqual(fresh, ["Mining → Basic (1 studied card)"])
+        msg = format_unmapped_note_types_notice(fresh)
+        self.assertIn("Note type not synced: Mining → Basic (1 studied card).", msg)
+        self.assertIn("Decks to sync", msg)
+
+        # Count growth (1 -> 2) does not warn again for the same deck + note type.
+        self.assertEqual(
+            consume_new_unmapped_note_types(self.store, "User 1", ["Mining → Basic (2 studied cards)"]),
+            [],
+        )
+
+        # A different deck + note type warns once, and another profile is tracked independently.
+        self.assertEqual(
+            consume_new_unmapped_note_types(
+                self.store,
+                "User 1",
+                ["Mining → Basic (2 studied cards)", "Core → Kanji (1 studied card)"],
+            ),
+            ["Core → Kanji (1 studied card)"],
+        )
+        self.assertEqual(
+            consume_new_unmapped_note_types(self.store, "User 2", ["Mining → Basic (1 studied card)"]),
+            ["Mining → Basic (1 studied card)"],
+        )
+
     def test_empty_new_deck_does_not_auto_confirm_before_first_studied_card(self):
         cid = self.card_of(self.add_note("猫", "ねこ", self.mining)).id  # new card, not studied yet
         self.confirming()
