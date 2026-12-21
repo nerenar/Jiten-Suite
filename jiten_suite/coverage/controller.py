@@ -8,7 +8,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Callable
 
-from ..client import DeckPage, JitenClient, JitenError, KnownWordAmounts, MediaDeck, address_problem, resolve_cover_url
+from ..client import (
+    DeckPage,
+    JitenClient,
+    JitenError,
+    KnownWordAmounts,
+    MediaDeck,
+    address_problem,
+    fetch_media_decks_batch,
+    resolve_cover_url,
+)
 from ..covers import CoverCache
 from ..imported_decks import ImportedDeckLink, ImportedDeckStore
 from ..qt_helpers import open_url_safely
@@ -30,7 +39,7 @@ POST_SYNC_DELAY_MS = 5_000
 STARTUP_DELAY_MS = 1_500
 COVER_FETCH_WORKERS = 4
 IN_ANKI_FETCH_WORKERS = 2
-MAX_IN_ANKI_FETCH = 30
+MAX_IN_ANKI_FETCH = 50
 MAX_IN_ANKI_SENTENCE_FETCH = 15
 
 
@@ -605,10 +614,13 @@ class CoverageController:
         sort_by: str,
         title_language: str,
         sort_order: str = "",
+        known_subdeck_ids: set[int] | None = None,
     ) -> tuple[DeckPage, set[int]]:
-        fetched: list[MediaDeck] = []
+        unique_ids = list(dict.fromkeys(int(d) for d in deck_ids if int(d or 0) > 0))
+        fetched_by_id = fetch_media_decks_batch(client, unique_ids, known_subdeck_ids=known_subdeck_ids)
         fatal: list[JitenError] = []
         missing: set[int] = set()
+        remaining_ids = [did for did in unique_ids if did not in fetched_by_id]
 
         def fetch_one(deck_id: int) -> MediaDeck | None:
             if fatal:
@@ -623,13 +635,15 @@ class CoverageController:
                     missing.add(deck_id)
                 return None
 
-        workers = min(IN_ANKI_FETCH_WORKERS, max(1, len(deck_ids)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for deck in pool.map(fetch_one, deck_ids):
-                if deck is not None:
-                    fetched.append(deck)
+        if remaining_ids:
+            workers = min(IN_ANKI_FETCH_WORKERS, max(1, len(remaining_ids)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for deck in pool.map(fetch_one, remaining_ids):
+                    if deck is not None:
+                        fetched_by_id[deck.deck_id] = deck
         if fatal:
             raise fatal[0]
+        fetched = [fetched_by_id[did] for did in unique_ids if did in fetched_by_id]
         ordered = sort_in_anki_decks(fetched, sort_by, title_language, sort_order)
         page = DeckPage(decks=ordered, total_items=len(ordered), page_size=max(1, len(ordered)), offset=0)
         return page, missing
@@ -752,6 +766,7 @@ class CoverageController:
         cache = self._load_cache(settings)
 
         in_anki_ids = self._select_in_anki_ids(live_links, cov.pinned_deck_ids)
+        in_anki_subdeck_ids = {link.jiten_deck_id for link in live_links if link.parent_jiten_deck_id}
         if target_tab == "in_anki" and not in_anki_ids and not cov.show_known_words:
             cache.tabs["in_anki"] = TabCache(decks=[], total_items=0, sort_by=cov.sort_by, fetched_at=utc_now_iso())
             self._save_cache(self.get_profile_name(), cache)
@@ -839,6 +854,7 @@ class CoverageController:
                         sort_by=cov.sort_by,
                         title_language=settings.title_language,
                         sort_order=cov.effective_sort_order,
+                        known_subdeck_ids=in_anki_subdeck_ids,
                     )
                     if want_in_anki_sentences and page.decks:
                         enriched, sentence_forbidden = self._fetch_in_anki_sentences(

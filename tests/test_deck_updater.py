@@ -690,6 +690,108 @@ class DeckUpdateLinkTests(unittest.TestCase):
             stale_fail(JitenError("rate_limited", "Too many requests.", 429, retry_after=60))
             self.assertIsNone(ctrl.check_rate_limit("fixed"))
 
+    def test_background_media_update_check_uses_deck_ids_batch_with_fallback(self) -> None:
+        from jiten_suite.client import DeckDetailPage, JitenError, MediaDeck
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import CoverageSettings, ImporterSettings, Settings
+
+        class _FakeDecks:
+            def get(self, did: int, default: object = False):
+                return {"id": did, "name": f"Deck {did}"}
+
+        class _FakeCol:
+            decks = _FakeDecks()
+
+        class _FakeMw:
+            state = "deckBrowser"
+            col = _FakeCol()
+
+        top1 = MediaDeck(deck_id=10, media_type=1, original_title="Deck 10", unique_word_count=15, children_deck_count=2)
+        top2 = MediaDeck(deck_id=20, media_type=1, original_title="Deck 20", unique_word_count=25, children_deck_count=0)
+        sub3 = MediaDeck(deck_id=30, media_type=1, original_title="Ep 1", parent_deck_id=10, unique_word_count=8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "imported.json"))
+            store.record("Main", ImportedDeckLink(anki_deck_id=1, jiten_deck_id=10, download_payload={"format": "Anki"}, jiten_unique_word_count=10))
+            store.record("Main", ImportedDeckLink(anki_deck_id=2, jiten_deck_id=20, download_payload={"format": "Anki"}, jiten_unique_word_count=20))
+            store.record("Main", ImportedDeckLink(anki_deck_id=3, jiten_deck_id=30, parent_jiten_deck_id=10, download_payload={"format": "Anki"}, jiten_unique_word_count=5))
+            settings = Settings(
+                setup_done=True,
+                coverage=CoverageSettings(enabled=False),
+                importer=ImporterSettings(enabled=True, enable_deck_updates=True, auto_update_linked_decks=False),
+            )
+
+            class _BatchClient:
+                def __init__(self, mode: str) -> None:
+                    self.mode = mode
+                    self.batch_calls: list[list[int]] = []
+                    self.detail_calls: list[int] = []
+
+                def media_decks_by_ids(self, deck_ids: list[int]) -> dict[int, MediaDeck]:
+                    self.batch_calls.append(list(deck_ids))
+                    if self.mode == "ok":
+                        return {10: top1, 20: top2}
+                    if self.mode == "server_err":
+                        raise JitenError("server", "500", status=500)
+                    if self.mode == "rate_limited":
+                        raise JitenError("rate_limited", "429", status=429, retry_after=60)
+                    return {}
+
+                def deck_detail(self, did: int) -> DeckDetailPage:
+                    self.detail_calls.append(did)
+                    mapping = {10: top1, 20: top2, 30: sub3}
+                    return DeckDetailPage(
+                        main_deck=mapping[did], parent_deck=None, subdecks=[], total_items=0, page_size=1, offset=0
+                    )
+
+            def run_mode(mode: str) -> tuple[_BatchClient, ImporterController]:
+                client = _BatchClient(mode)
+                ctrl = ImporterController(
+                    mw=_FakeMw(),
+                    cover_cache=CoverCache(tmp),
+                    get_settings=lambda: settings,
+                    save_settings=lambda _s: None,
+                    get_profile_gen=lambda: 1,
+                    anki_closing=lambda: False,
+                    open_settings=lambda: None,
+                    run_background=lambda fn, ok, fail: _exec_sync(fn, ok, fail),
+                    get_profile_name=lambda: "Main",
+                    imported_store=store,
+                )
+                ctrl.make_client = lambda _s: client
+                ctrl.maybe_check_updates_in_background(force=True)
+                return client, ctrl
+
+            def _exec_sync(fn, ok, fail):
+                try:
+                    res = fn()
+                except Exception as exc:
+                    fail(exc)
+                else:
+                    ok(res)
+
+            # 1) Happy path: batch gets top-level [10, 20], only known subdeck 30 hits deck_detail.
+            c_ok, ctrl_ok = run_mode("ok")
+            self.assertEqual(len(c_ok.batch_calls), 1)
+            self.assertEqual(sorted(c_ok.batch_calls[0]), [10, 20])
+            self.assertEqual(c_ok.detail_calls, [30])
+            self.assertEqual(set(ctrl_ok._updater.polled_decks.keys()), {10, 20, 30})
+
+            # 2) Batch 500 falls back to deck_detail for all 3 decks.
+            c_fb, ctrl_fb = run_mode("server_err")
+            self.assertEqual(len(c_fb.batch_calls), 1)
+            self.assertEqual(sorted(c_fb.batch_calls[0]), [10, 20])
+            self.assertEqual(sorted(c_fb.detail_calls), [10, 20, 30])
+            self.assertEqual(set(ctrl_fb._updater.polled_decks.keys()), {10, 20, 30})
+
+            # 3) Batch 429 stops immediately without fallback deck_detail calls.
+            c_rl, ctrl_rl = run_mode("rate_limited")
+            self.assertEqual(len(c_rl.batch_calls), 1)
+            self.assertEqual(sorted(c_rl.batch_calls[0]), [10, 20])
+            self.assertEqual(c_rl.detail_calls, [])
+            self.assertIsNotNone(ctrl_rl.check_rate_limit("fixed"))
+
 
 @unittest.skipIf(Collection is None, "anki package not installed")
 class DeckUpdaterCollectionTests(unittest.TestCase):

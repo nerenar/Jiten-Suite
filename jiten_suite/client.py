@@ -39,6 +39,7 @@ CARDS_PATH = "/api/user/vocabulary/cards"
 EXPORT_PATH = "/api/user/vocabulary/export?includeWordText=true"
 KNOWN_AMOUNT_PATH = "/api/user/vocabulary/known-ids/amount"
 MEDIA_DECKS_PATH = "/api/media-deck/get-media-decks"
+MAX_DECK_IDS_BATCH = 50
 MEDIA_DECK_PREFIX = "/api/media-deck"
 VOCAB_PREFIX = "/api/vocabulary"
 READER_LOOKUP_PATH = "/api/reader/lookup-vocabulary"
@@ -1141,6 +1142,52 @@ class JitenClient:
         current_offset = max(0, _safe_int(data.get("currentOffset"), int(offset)))
         return DeckPage(decks=decks, total_items=total, page_size=page_size, offset=current_offset)
 
+    def media_decks_by_ids(self, deck_ids: list[int]) -> dict[int, MediaDeck]:
+        """Fetches top-level media decks in batches via GET /api/media-deck/get-media-decks?deckIds=...
+
+        Returns {deck_id: MediaDeck} for matched top-level decks. If a server appears to ignore
+        deckIds (returns unrequested IDs), stops batching and returns {} so callers fall back
+        to per-deck deck_detail() requests cleanly.
+        """
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in deck_ids:
+            did = int(raw_id or 0)
+            if did > 0 and did not in seen:
+                seen.add(did)
+                unique_ids.append(did)
+        if not unique_ids:
+            return {}
+
+        found: dict[int, MediaDeck] = {}
+        for start in range(0, len(unique_ids), MAX_DECK_IDS_BATCH):
+            chunk = unique_ids[start : start + MAX_DECK_IDS_BATCH]
+            chunk_set = set(chunk)
+            params: dict[str, Any] = {
+                "deckIds": ",".join(str(d) for d in chunk),
+                "limit": len(chunk),
+                "offset": 0,
+            }
+            path = f"{MEDIA_DECKS_PATH}?{urlencode(params)}"
+            data = self._request("GET", path, timeout=25.0, require_auth=False)
+            if not isinstance(data, dict):
+                raise JitenError("server", "Jiten sent an unexpected response.")
+            raw_items = data.get("data")
+            if not isinstance(raw_items, list):
+                raise JitenError("server", "Jiten sent an unexpected deck list.")
+            parsed = [
+                MediaDeck.from_api(item)
+                for item in raw_items
+                if isinstance(item, dict) and item.get("deckId")
+            ]
+            # Older servers that ignore unknown query params return unrelated catalog rows.
+            if any(d.deck_id not in chunk_set for d in parsed):
+                return {}
+            for deck in parsed:
+                if deck.original_title or deck.english_title or deck.romaji_title:
+                    found[deck.deck_id] = deck
+        return found
+
     def deck_detail(self, deck_id: int, *, offset: int = 0) -> DeckDetailPage:
         params: dict[str, Any] = {}
         if offset > 0:
@@ -1748,3 +1795,28 @@ def _short(text: str, limit: int = 300) -> str:
         if "<" in text and ">" in text:
             text = _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", text)).strip()
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def fetch_media_decks_batch(
+    client: Any,
+    deck_ids: list[int],
+    *,
+    known_subdeck_ids: set[int] | None = None,
+) -> dict[int, MediaDeck]:
+    """Fetches top-level media decks via client.media_decks_by_ids() with safe fallback error handling.
+
+    Re-raises auth, rate-limit, config, network, and transient overload errors (502/503/504)
+    so callers do not hammer per-deck fallbacks when Jiten is unavailable.
+    """
+    subdeck_set = set(known_subdeck_ids or ())
+    batch_ids = [int(did) for did in deck_ids if int(did or 0) > 0 and int(did) not in subdeck_set]
+    if not batch_ids or not hasattr(client, "media_decks_by_ids"):
+        return {}
+    batch_set = set(batch_ids)
+    try:
+        batch_result = client.media_decks_by_ids(batch_ids)
+    except JitenError as err:
+        if err.kind in ("auth", "rate_limited", "config", "network") or err.status in (502, 503, 504):
+            raise
+        return {}
+    return {did: deck for did, deck in batch_result.items() if did in batch_set}

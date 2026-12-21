@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from aqt.operations import QueryOp
 
-from ..client import JitenClient, JitenError, MediaDeck
+from ..client import JitenClient, JitenError, MediaDeck, fetch_media_decks_batch
 from ..coverage.cache import utc_now_iso
 from ..imported_decks import ImportedDeckLink
 from ..settings import Settings
@@ -30,7 +30,7 @@ UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 STUDY_UPDATE_CHECK_INTERVAL_SECONDS = 120
 UPDATE_CHECK_STARTUP_DELAY_MS = 8000
 STUDY_UPDATE_STARTUP_DELAY_MS = 1000
-MAX_BG_UPDATE_CHECKS = 20
+MAX_BG_UPDATE_CHECKS = 50
 
 UpdateSignature = tuple[str, int, int, int]
 
@@ -388,12 +388,15 @@ class DeckUpdateController:
 
         gen = self.host.get_profile_gen()
         client = self.host.make_client(settings)
-        deck_ids = [link.jiten_deck_id for link in eligible]
+        deck_ids = list(dict.fromkeys(link.jiten_deck_id for link in eligible if link.jiten_deck_id > 0))
+        known_subdeck_ids = {link.jiten_deck_id for link in eligible if link.parent_jiten_deck_id}
         self.update_check_inflight = True
 
         def fetch() -> dict[int, MediaDeck]:
-            found: dict[int, MediaDeck] = {}
+            found = fetch_media_decks_batch(client, deck_ids, known_subdeck_ids=known_subdeck_ids)
             for did in deck_ids:
+                if did in found:
+                    continue
                 try:
                     detail = client.deck_detail(did)
                 except JitenError as err:

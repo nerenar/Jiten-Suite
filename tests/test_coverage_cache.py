@@ -447,6 +447,114 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
         self.assertIsNone(cache.deck_week_delta(d_planning_12, today="2026-12-12"))
         self.assertEqual(cache.deck_delta(d_planning_12, today="2026-12-12"), 0.0)
 
+    def test_in_anki_fetch_uses_deck_ids_batch_and_falls_back_cleanly(self) -> None:
+        from jiten_suite.client import DeckDetailPage, JitenError
+        from jiten_suite.coverage.controller import CoverageController
+
+        top10 = MediaDeck(
+            deck_id=10,
+            media_type=1,
+            original_title="Top 10",
+            coverage=70.0,
+            readable_sentences=60.0,
+            i_plus_one_sentences=15.0,
+            unique_word_count=1000,
+        )
+        top20 = MediaDeck(
+            deck_id=20,
+            media_type=1,
+            original_title="Top 20",
+            coverage=80.0,
+            readable_sentences=75.0,
+            i_plus_one_sentences=10.0,
+            unique_word_count=2000,
+        )
+        sub30 = MediaDeck(deck_id=30, media_type=1, original_title="Ep 1", parent_deck_id=10, coverage=65.0)
+
+        # 1) Happy path: batch gets top-level [10, 20] (with sentence stats), known subdeck 30 goes
+        #    directly to deck_detail, deleted 999 omitted from batch -> 404 on deck_detail -> missing.
+        class _Client:
+            def __init__(self) -> None:
+                self.batch_calls: list[list[int]] = []
+                self.detail_calls: list[int] = []
+                self.sentence_calls: list[int] = []
+
+            def media_decks_by_ids(self, deck_ids: list[int]) -> dict[int, MediaDeck]:
+                self.batch_calls.append(list(deck_ids))
+                return {10: top10, 20: top20}
+
+            def deck_detail(self, deck_id: int) -> DeckDetailPage:
+                self.detail_calls.append(deck_id)
+                if deck_id == 30:
+                    return DeckDetailPage(
+                        main_deck=sub30, parent_deck=top10, subdecks=[], total_items=0, page_size=1, offset=0
+                    )
+                raise JitenError("bad_request", "Not found", status=404)
+
+            def deck_sentence_summary(self, deck_id: int) -> tuple[float, float] | None:
+                self.sentence_calls.append(deck_id)
+                return (55.0, 12.0)
+
+        client = _Client()
+        page, missing = CoverageController._fetch_in_anki_page(
+            client,
+            [10, 20, 30, 999],
+            sort_by="totalCoverage",
+            title_language="original",
+            known_subdeck_ids={30},
+        )
+        self.assertEqual(client.batch_calls, [[10, 20, 999]])
+        self.assertEqual(sorted(client.detail_calls), [30, 999])
+        self.assertEqual(missing, {999})
+        self.assertEqual([d.deck_id for d in page.decks], [20, 10, 30])
+        # Top-level decks already carry sentence stats from batch -> only subdeck 30 needs /sentence-summary!
+        enriched, forbidden = CoverageController._fetch_in_anki_sentences(
+            client, page.decks, limit=10, pinned_deck_ids=[]
+        )
+        self.assertFalse(forbidden)
+        self.assertEqual(client.sentence_calls, [30])
+        self.assertEqual(next(d for d in enriched if d.deck_id == 30).readable_sentences, 55.0)
+
+        # 2) Batch 500 error falls back to per-deck deck_detail cleanly.
+        class _FallbackClient(_Client):
+            def media_decks_by_ids(self, deck_ids: list[int]) -> dict[int, MediaDeck]:
+                self.batch_calls.append(list(deck_ids))
+                raise JitenError("server", "500 on deckIds", status=500)
+
+            def deck_detail(self, deck_id: int) -> DeckDetailPage:
+                self.detail_calls.append(deck_id)
+                return DeckDetailPage(
+                    main_deck=top10 if deck_id == 10 else top20,
+                    parent_deck=None,
+                    subdecks=[],
+                    total_items=0,
+                    page_size=1,
+                    offset=0,
+                )
+
+        fb_client = _FallbackClient()
+        fb_page, fb_missing = CoverageController._fetch_in_anki_page(
+            fb_client, [10, 20], sort_by="totalCoverage", title_language="original"
+        )
+        self.assertEqual(fb_client.batch_calls, [[10, 20]])
+        self.assertEqual(sorted(fb_client.detail_calls), [10, 20])
+        self.assertEqual(fb_missing, set())
+        self.assertEqual({d.deck_id for d in fb_page.decks}, {10, 20})
+
+        # 3) Batch 429 rate-limit and 503 overload errors do NOT hammer fallback deck_detail calls.
+        for err_kind, err_status in (("rate_limited", 429), ("server", 503)):
+            class _StopClient(_Client):
+                def media_decks_by_ids(self, deck_ids: list[int]) -> dict[int, MediaDeck]:
+                    raise JitenError(err_kind, "Stop", status=err_status)
+
+            stop_client = _StopClient()
+            with self.assertRaises(JitenError) as ctx:
+                CoverageController._fetch_in_anki_page(
+                    stop_client, [10, 20], sort_by="totalCoverage", title_language="original"
+                )
+            self.assertEqual(ctx.exception.status, err_status)
+            self.assertEqual(stop_client.detail_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

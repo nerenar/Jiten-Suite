@@ -263,6 +263,58 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("<html>", str(ctx.exception))
         self.assertIn("Access Denied", str(ctx.exception))
 
+    def test_media_decks_by_ids_batches_dedupes_and_detects_older_server(self):
+        # Deduplicates, ignores non-positive IDs, and chunks > 50 IDs into 50 + remainder.
+        ids = [0, -3] + list(range(1, 56)) + [1, 2]
+        seen_paths: list[str] = []
+
+        def fake_request(method, path, **kwargs):
+            seen_paths.append(path)
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(path).query)
+            req_ids = [int(x) for x in q["deckIds"][0].split(",")]
+            return {
+                "data": [
+                    {
+                        "deckId": did,
+                        "mediaType": 1,
+                        "originalTitle": f"Deck {did}",
+                        "uniqueWordCount": 100 + did,
+                        "coverage": 50.0,
+                        "readableSentences": 61.5,
+                        "iPlusOneSentences": 14.0,
+                    }
+                    for did in req_ids
+                    if did != 55  # simulate one missing/subdeck ID
+                ]
+            }
+
+        orig = self.client._request
+        self.client._request = fake_request
+        try:
+            found = self.client.media_decks_by_ids(ids)
+            self.assertEqual(len(seen_paths), 2)
+            self.assertIn("limit=50", seen_paths[0])
+            self.assertIn("limit=5", seen_paths[1])
+            self.assertEqual(len(found), 54)
+            self.assertNotIn(55, found)
+            self.assertEqual(found[1].readable_sentences, 61.5)
+            self.assertEqual(found[1].i_plus_one_sentences, 14.0)
+
+            # Older server ignoring deckIds returns unrequested catalog IDs -> returns {} cleanly.
+            self.client._request = lambda method, path, **kwargs: {
+                "data": [{"deckId": 999, "mediaType": 1, "originalTitle": "Popular #1"}]
+            }
+            self.assertEqual(self.client.media_decks_by_ids([10, 20]), {})
+
+            # Malformed stub with empty title is skipped so caller can fall back to deck_detail.
+            self.client._request = lambda method, path, **kwargs: {
+                "data": [{"deckId": 10, "mediaType": 1, "originalTitle": ""}]
+            }
+            self.assertEqual(self.client.media_decks_by_ids([10]), {})
+        finally:
+            self.client._request = orig
+
 
 if __name__ == "__main__":
     unittest.main()
