@@ -6,7 +6,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from jiten_suite.client import EXPORT_PATH, IMPORT_PATH, ME_PATH, JitenClient, JitenError
+from jiten_suite.client import JitenClient, JitenError
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -65,7 +65,7 @@ class ClientTests(unittest.TestCase):
         self.respond(200, {"id": "abc", "userName": "tester", "email": "x"})
         user = self.client.me()
         self.assertEqual((user.id, user.username), ("abc", "tester"))
-        self.assertEqual(StubHandler.requests[0]["path"], ME_PATH)
+        self.assertEqual(StubHandler.requests[0]["path"], "/api/auth/me")
         self.assertEqual(StubHandler.requests[0]["auth"], "ApiKey ak_test")
         from jiten_suite import __version__
         self.assertEqual(StubHandler.requests[0]["user_agent"], f"JitenSuite/{__version__}")
@@ -81,7 +81,7 @@ class ClientTests(unittest.TestCase):
         self.respond(200, raw)
         got = self.client.export()
         self.assertEqual(got, raw)
-        self.assertEqual(StubHandler.requests[0]["path"], EXPORT_PATH)
+        self.assertEqual(StubHandler.requests[0]["path"], "/api/user/vocabulary/export?includeWordText=true")
         self.assertEqual(StubHandler.requests[0]["auth"], "ApiKey ak_test")
 
     def test_gzip_response_is_decompressed(self):
@@ -102,7 +102,7 @@ class ClientTests(unittest.TestCase):
         result = self.client.import_cards([{"Card": {"Word": "猫"}, "ReviewLogs": []}], parse_words=True)
         self.assertEqual(result["imported"], 1)
         sent = StubHandler.requests[0]
-        self.assertEqual((sent["method"], sent["path"]), ("POST", IMPORT_PATH))
+        self.assertEqual((sent["method"], sent["path"]), ("POST", "/api/user/vocabulary/import-from-anki"))
         self.assertIsNone(sent["content_encoding"])
         self.assertEqual(sent["body"], {"cards": [{"Card": {"Word": "猫"}, "ReviewLogs": []}],
                                         "overwrite": True, "parseWords": True})
@@ -133,6 +133,7 @@ class ClientTests(unittest.TestCase):
         self.respond(200, {"resolved": [{"word": "九", "reading": "く", "wordId": 1578150, "readingIndex": 0, "forms": []}]})
         result = self.client.resolve_words([("九", "く"), ("謎語", "")], parse_words=False)
         self.assertEqual(result, {("九", "く"): (1578150, 0), ("謎語", ""): None})
+        self.assertEqual(StubHandler.requests[0]["path"], "/api/user/vocabulary/resolve-words")
         self.assertEqual(StubHandler.requests[0]["body"],
                          {"pairs": [{"word": "九", "reading": "く"}, {"word": "謎語", "reading": ""}], "parseWords": False})
 
@@ -154,7 +155,7 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(JitenError) as ctx:
             self.client.me()
         self.assertEqual(ctx.exception.kind, "config")
-        self.assertEqual([r["path"] for r in StubHandler.requests], [ME_PATH])  # /elsewhere never requested
+        self.assertEqual([r["path"] for r in StubHandler.requests], ["/api/auth/me"])  # /elsewhere never requested
 
     def test_key_only_goes_over_https_or_to_this_computer(self):
         from jiten_suite.client import JitenClient, address_problem
@@ -248,6 +249,13 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(JitenError) as ctx:
             self.client.cards()
         self.assertEqual(ctx.exception.kind, "server")
+        self.assertEqual(StubHandler.requests[0]["path"], "/api/user/vocabulary/cards")
+
+    def test_known_word_amounts_path_and_parsing(self):
+        self.respond(200, {"young": 10, "mature": 20, "mastered": 30, "blacklisted": 2, "wordSetMastered": 5})
+        got = self.client.known_word_amounts()
+        self.assertEqual(StubHandler.requests[0]["path"], "/api/user/vocabulary/known-ids/amount")
+        self.assertEqual((got.young, got.mature, got.mastered, got.blacklisted, got.word_set_mastered), (10, 20, 30, 2, 5))
 
     def test_truncated_gzip_with_max_bytes_raises_network_error(self):
         compressed = gzip.compress(b"word,form,rank\n" * 50)
@@ -294,6 +302,7 @@ class ClientTests(unittest.TestCase):
         try:
             found = self.client.media_decks_by_ids(ids)
             self.assertEqual(len(seen_paths), 2)
+            self.assertTrue(seen_paths[0].startswith("/api/media-deck/get-media-decks?"))
             self.assertIn("limit=50", seen_paths[0])
             self.assertIn("limit=5", seen_paths[1])
             self.assertEqual(len(found), 54)

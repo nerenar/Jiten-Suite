@@ -1225,6 +1225,74 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
             finally:
                 col.close()
 
+    def test_flagged_suspended_and_revlog_history_cards_protected_before_and_after_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            col, did, model = self._setup_collection(tmp)
+            try:
+                apkg_v1 = _build_apkg_bytes(
+                    [
+                        (1, _make_lapis_fields("猫", "ねこ", word_id=10, reading_index=0), ""),
+                        (2, _make_lapis_fields("犬", "いぬ", word_id=20, reading_index=0), ""),
+                        (3, _make_lapis_fields("鳥", "とり", word_id=30, reading_index=0), ""),
+                        (4, _make_lapis_fields("魚", "さかな", word_id=40, reading_index=0), ""),
+                        (5, _make_lapis_fields("馬", "うま", word_id=50, reading_index=0), ""),
+                    ]
+                )
+                link = ImportedDeckLink(
+                    anki_deck_id=did,
+                    jiten_deck_id=911,
+                    anki_deck_name="Jiten::Test Anime",
+                    download_payload={"format": 1, "downloadType": 1},
+                )
+                plan1 = plan_deck_update(col, link, read_apkg_notes(apkg_v1))
+                res1 = apply_deck_update(col, plan1, remove_unstudied=True)
+                link = merge_link_after_update(
+                    link,
+                    res1,
+                    unique_word_count=5,
+                    children_deck_count=0,
+                    imported_at="2026-12-20T22:00:00Z",
+                )
+                nid_flag_pre, nid_flag_post, nid_susp_post, nid_revlog_pre, nid_untouched = res1.added_note_ids
+
+                # Flag note 1 and add revlog history (with reps=0 reset) on note 4 BEFORE preview.
+                cid_flag_pre = int(col.get_note(nid_flag_pre).cards()[0].id)
+                col.set_user_flag_for_cards(1, [cid_flag_pre])
+                cid_revlog_pre = int(col.get_note(nid_revlog_pre).cards()[0].id)
+                col.db.execute(
+                    "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)"
+                    " values (?, ?, -1, 3, 1, 0, 2500, 1000, 0)",
+                    1_700_000_000_000,
+                    cid_revlog_pre,
+                )
+
+                # Incoming v2 drops all 5 words and adds 1 replacement word.
+                apkg_v2 = _build_apkg_bytes(
+                    [(6, _make_lapis_fields("羊", "ひつじ", word_id=60, reading_index=0), "")]
+                )
+                plan2 = plan_deck_update(col, link, read_apkg_notes(apkg_v2))
+                self.assertEqual(
+                    sorted(r.note_id for r in plan2.to_remove),
+                    sorted([nid_flag_post, nid_susp_post, nid_untouched]),
+                )
+                self.assertEqual(plan2.protected_removed, 2)
+
+                # Flag note 2 and suspend note 3 AFTER preview, BEFORE apply.
+                cid_flag_post = int(col.get_note(nid_flag_post).cards()[0].id)
+                cid_susp_post = int(col.get_note(nid_susp_post).cards()[0].id)
+                col.set_user_flag_for_cards(2, [cid_flag_post])
+                col.sched.suspend_cards([cid_susp_post])
+
+                res2 = apply_deck_update(col, plan2, remove_unstudied=True)
+                self.assertEqual(res2.removed_note_ids, [nid_untouched])
+                self.assertEqual(res2.skipped_remove_count, 2)
+                remaining = set(col.find_notes(""))
+                for protected_nid in (nid_flag_pre, nid_flag_post, nid_susp_post, nid_revlog_pre):
+                    self.assertIn(protected_nid, remaining)
+                self.assertNotIn(nid_untouched, remaining)
+            finally:
+                col.close()
+
     def test_homograph_with_different_id_not_skipped_by_recorded_text_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             col, did, model = self._setup_collection(tmp)

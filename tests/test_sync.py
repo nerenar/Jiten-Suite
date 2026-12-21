@@ -187,7 +187,7 @@ class SyncTests(unittest.TestCase):
         entry = self.jiten.requests[0]["entries"][0]
         self.assertEqual(entry["Card"]["Word"], "食べる")
         self.assertEqual(entry["Card"]["Reading"], "たべる")
-        self.assertEqual(entry["Card"]["State"], mapping.FSRS_REVIEW)
+        self.assertEqual(entry["Card"]["State"], 2)
         day_start = mapping.day_start_from_cutoff(self.col.sched.day_cutoff)
         expected_due = mapping._safe_iso(mapping.due_epoch(
             mapping.CardRow(card_id, 0, 0, 0, 2, 2, self.col.sched.today + 12, 0, 0, 20, 2500, 0, 2, 0),

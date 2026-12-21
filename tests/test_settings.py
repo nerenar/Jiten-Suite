@@ -3,7 +3,6 @@
 import unittest
 
 from jiten_suite.settings import (
-    DEFAULT_API_BASE,
     DeckSync,
     NoteTypeMapping,
     Settings,
@@ -27,7 +26,7 @@ class ProfileSettingsTests(unittest.TestCase):
     def test_empty_config_returns_blank_settings(self):
         s = load_profile_settings({"profiles": {}}, "Japanese")
         self.assertEqual(s.api_key, "")
-        self.assertEqual(s.api_base, DEFAULT_API_BASE)
+        self.assertEqual(s.api_base, "https://api.jiten.moe")
         self.assertTrue(s.show_toolbar_button)
         self.assertEqual(s.decks, [])
 

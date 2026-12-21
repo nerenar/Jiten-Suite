@@ -144,7 +144,7 @@ class SuiteSettingsAndUpgradeTests(unittest.TestCase):
         self.assertEqual(clamp_auto_refresh_minutes("bad"), DEFAULT_AUTO_REFRESH_MINUTES)
         self.assertEqual(normalize_pinned_ids([5, "5", -1, 0, "bad", 12]), [5, 12])
         self.assertEqual(normalize_parent_deck("::Jiten:: Anime ::"), "Jiten::Anime")
-        self.assertEqual(web_base_from_api(DEFAULT_API_BASE), DEFAULT_WEB_BASE)
+        self.assertEqual(web_base_from_api("https://api.jiten.moe"), "https://jiten.moe")
         self.assertEqual(web_base_from_api("https://api.staging.jiten.moe"), "https://staging.jiten.moe")
         self.assertEqual(web_base_from_api("http://localhost:5000"), "http://localhost:5000")
 

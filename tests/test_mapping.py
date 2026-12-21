@@ -33,17 +33,18 @@ class SkipTests(unittest.TestCase):
 
 
 class StateTests(unittest.TestCase):
+    # Literal wire values expected by Jiten's FsrsState enum: Learning=1, Review=2, Relearning=3.
     def test_learning_and_relearning_map_to_learning(self):
-        self.assertEqual(mapping.card_state(card(queue=1, type=1)), mapping.FSRS_LEARNING)
-        self.assertEqual(mapping.card_state(card(queue=1, type=3)), mapping.FSRS_LEARNING)
-        self.assertEqual(mapping.card_state(card(queue=3, type=1)), mapping.FSRS_LEARNING)
+        self.assertEqual(mapping.card_state(card(queue=1, type=1)), 1)
+        self.assertEqual(mapping.card_state(card(queue=1, type=3)), 1)
+        self.assertEqual(mapping.card_state(card(queue=3, type=1)), 1)
 
     def test_review_maps_to_review(self):
-        self.assertEqual(mapping.card_state(card(queue=2, type=2)), mapping.FSRS_REVIEW)
+        self.assertEqual(mapping.card_state(card(queue=2, type=2)), 2)
 
     def test_buried_card_keeps_its_underlying_state(self):
-        self.assertEqual(mapping.card_state(card(queue=-3, type=2)), mapping.FSRS_REVIEW)
-        self.assertEqual(mapping.card_state(card(queue=-2, type=1)), mapping.FSRS_LEARNING)
+        self.assertEqual(mapping.card_state(card(queue=-3, type=2)), 2)
+        self.assertEqual(mapping.card_state(card(queue=-2, type=1)), 1)
 
 
 class DueTests(unittest.TestCase):
@@ -204,12 +205,12 @@ class PayloadTests(unittest.TestCase):
             "Reps": 8,
             "Lapses": 1,
             "Due": iso(DAY_START + 5 * DAY),
-            "State": mapping.FSRS_REVIEW,
+            "State": 2,
             "LastReview": iso(1_700_172_800),
         })
         self.assertEqual(payload["ReviewLogs"], [
-            {"Rating": 3, "ReviewDateTime": iso(1_700_000_000), "ReviewDuration": 4200, "State": mapping.FSRS_LEARNING},
-            {"Rating": 4, "ReviewDateTime": iso(1_700_086_400), "ReviewDuration": 3100, "State": mapping.FSRS_REVIEW},
+            {"Rating": 3, "ReviewDateTime": iso(1_700_000_000), "ReviewDuration": 4200, "State": 1},
+            {"Rating": 4, "ReviewDateTime": iso(1_700_086_400), "ReviewDuration": 3100, "State": 2},
             {"Rating": 3, "ReviewDateTime": iso(1_700_172_800), "ReviewDuration": 2000},
         ])
 
