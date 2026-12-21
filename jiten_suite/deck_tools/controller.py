@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from aqt.qt import QAction
 
-from ..anki_helpers import list_selectable_decks
+from ..anki_helpers import iter_chunks, list_selectable_decks
 from ..client import JitenClient, JitenError, address_problem
 from ..imported_decks import ImportedDeckStore
 from ..importer.cache import SessionCache
@@ -124,6 +124,10 @@ class DeckToolsController:
         self._pre_sync_revlog_ids: set[int] | None = None
         self._pre_sync_profile: str = ""
         self._skip_sync_catchup: bool = False
+        self._sync_catchup_inflight: bool = False
+        self._sync_catchup_rerun: bool = False
+        self._scan_seq: int = 0
+        self._reorder_seq: int = 0
 
     def invalidate_duplicate_index(self) -> None:
         self._dup_index = None
@@ -196,6 +200,11 @@ class DeckToolsController:
         self._pre_sync_revlog_ids = None
         self._pre_sync_profile = ""
         self._skip_sync_catchup = False
+        self._dup_index_building = False
+        self._sync_catchup_inflight = False
+        self._sync_catchup_rerun = False
+        self._scan_seq += 1
+        self._reorder_seq += 1
         self.invalidate_duplicate_index()
         col = getattr(self.mw, "col", None)
         if col is not None and self._auto_suspend_active(self.get_settings()):
@@ -218,6 +227,11 @@ class DeckToolsController:
         self._undo_entries.clear()
         self._review_auto_suspended_cids.clear()
         self._skip_sync_catchup = True
+        self._dup_index_building = False
+        self._sync_catchup_inflight = False
+        self._sync_catchup_rerun = False
+        self._scan_seq += 1
+        self._reorder_seq += 1
         col = getattr(self.mw, "col", None)
         if col is not None and self._auto_suspend_active(self.get_settings()):
             try:
@@ -250,6 +264,8 @@ class DeckToolsController:
         self.invalidate_duplicate_index()
 
     def _close_dialog(self) -> None:
+        self._scan_seq += 1
+        self._reorder_seq += 1
         if self._dialog is not None:
             try:
                 self._dialog.force_close()
@@ -375,6 +391,7 @@ class DeckToolsController:
         dlg.show()
 
     def _on_dialog_closed(self, _result: int) -> None:
+        self._scan_seq += 1
         self._dialog = None
 
     def _resolve_missing(
@@ -420,64 +437,82 @@ class DeckToolsController:
             return
 
         profile = self.get_profile_name()
-        note_word_ids = (
-            self.imported_store.note_word_ids_map(profile)
-            if self.imported_store is not None
-            else None
-        )
-        deck_field_maps = (
-            self.imported_store.deck_field_maps(profile, col)
-            if self.imported_store is not None
-            else None
-        )
-        scan = collect_new_deck_cards(
-            col,
-            deck_id,
-            settings,
-            self.store,
-            include_subdecks=include_subdecks,
-            note_word_ids=note_word_ids,
-            deck_field_maps=deck_field_maps,
-        )
-        if scan.total_new_cards == 0 or not scan.candidates:
-            empty_plan = SuspendPlan(
-                deck_id=scan.deck_id,
-                deck_name=scan.deck_name,
-                total_new_cards=scan.total_new_cards,
-                japanese_new_cards=len(scan.candidates),
-                unresolved_cards=0,
-            )
-            done(True, empty_plan)
-            return
-
         gen = self.get_profile_gen()
+        self._scan_seq += 1
+        req_seq = self._scan_seq
+        links = self.imported_store.load(profile) if self.imported_store is not None else []
+        note_word_ids = (
+            ImportedDeckStore.note_word_ids_from_links(links)
+            if self.imported_store is not None
+            else None
+        )
 
-        def work() -> SuspendPlan:
-            client = JitenClient(settings.base_url, settings.api_key, timeout=60.0)
-            newly_resolved = self._resolve_missing(client, settings.base_url, scan.unresolved_by_parse)
-            word_keys = collect_resolved_word_keys(scan, newly_resolved)
-            states_by_key = client.lookup_known_states(word_keys) if word_keys else {}
-            known_index = build_known_state_index(
-                states_by_key,
-                include_mastered=include_mastered,
-                include_mature=include_mature,
-                include_blacklisted=include_blacklisted,
-                include_young=include_young,
+        def run_local_scan(target_col: Any) -> Any:
+            deck_field_maps = (
+                ImportedDeckStore.deck_field_maps_from_links(links, target_col)
+                if self.imported_store is not None
+                else None
             )
-            return match_known_cards(scan, newly_resolved, known_index)
+            return collect_new_deck_cards(
+                target_col,
+                deck_id,
+                settings,
+                self.store,
+                include_subdecks=include_subdecks,
+                note_word_ids=note_word_ids,
+                deck_field_maps=deck_field_maps,
+            )
 
-        def ok(plan: SuspendPlan) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+        def after_local_scan(scan: Any) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._scan_seq:
                 return
-            done(True, plan)
-
-        def fail(error: Exception) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+            if scan.total_new_cards == 0 or not scan.candidates:
+                empty_plan = SuspendPlan(
+                    deck_id=scan.deck_id,
+                    deck_name=scan.deck_name,
+                    total_new_cards=scan.total_new_cards,
+                    japanese_new_cards=len(scan.candidates),
+                    unresolved_cards=0,
+                )
+                done(True, empty_plan)
                 return
-            msg = str(error) if isinstance(error, JitenError) else f"Couldn't scan Jiten vocabulary: {error}"
-            done(False, msg)
 
-        self.run_background(work, ok, fail)
+            def work() -> SuspendPlan:
+                client = JitenClient(settings.base_url, settings.api_key, timeout=60.0)
+                newly_resolved = self._resolve_missing(client, settings.base_url, scan.unresolved_by_parse)
+                word_keys = collect_resolved_word_keys(scan, newly_resolved)
+                states_by_key = client.lookup_known_states(word_keys) if word_keys else {}
+                known_index = build_known_state_index(
+                    states_by_key,
+                    include_mastered=include_mastered,
+                    include_mature=include_mature,
+                    include_blacklisted=include_blacklisted,
+                    include_young=include_young,
+                )
+                return match_known_cards(scan, newly_resolved, known_index)
+
+            def ok(plan: SuspendPlan) -> None:
+                if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._scan_seq:
+                    return
+                done(True, plan)
+
+            def fail(error: Exception) -> None:
+                if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._scan_seq:
+                    return
+                msg = str(error) if isinstance(error, JitenError) else f"Couldn't scan Jiten vocabulary: {error}"
+                done(False, msg)
+
+            self.run_background(work, ok, fail)
+
+        def local_scan_failed(error: Exception) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._scan_seq:
+                return
+            done(False, f"Couldn't scan deck: {error}")
+
+        if self.run_with_collection is not None:
+            self.run_with_collection(run_local_scan, after_local_scan, local_scan_failed)
+        else:
+            after_local_scan(run_local_scan(col))
 
     def _remember_undo(
         self,
@@ -523,16 +558,17 @@ class DeckToolsController:
         settings: Settings,
         profile: str,
     ) -> tuple[set[int], dict[int, tuple[int, int]] | None, dict[tuple[int, int], dict[str, str]] | None]:
-        connected_dids = connected_jiten_deck_ids(col, settings, self.imported_store, profile)
+        links = self.imported_store.live_links(profile, col) if self.imported_store is not None else []
+        connected_dids = connected_jiten_deck_ids(col, settings, self.imported_store, profile, links=links)
         if not connected_dids:
             return set(), None, None
         note_word_ids = (
-            self.imported_store.note_word_ids_map(profile)
+            ImportedDeckStore.note_word_ids_from_links(links)
             if self.imported_store is not None
             else None
         )
         deck_field_maps = (
-            self.imported_store.deck_field_maps(profile, col)
+            ImportedDeckStore.deck_field_maps_from_links(links, col)
             if self.imported_store is not None
             else None
         )
@@ -551,7 +587,12 @@ class DeckToolsController:
         )
 
     def _warm_duplicate_index_async(self) -> None:
-        if self._dup_index_building or self.anki_closing() or self.run_with_collection is None:
+        if (
+            self._dup_index_building
+            or self._sync_catchup_inflight
+            or self.anki_closing()
+            or self.run_with_collection is None
+        ):
             return
         col = getattr(self.mw, "col", None)
         if col is None:
@@ -579,20 +620,29 @@ class DeckToolsController:
             )
 
         def ok(index: DuplicateNewCardIndex) -> None:
+            if profile_gen != self.get_profile_gen():
+                return
             self._dup_index_building = False
-            if (
-                self.anki_closing()
-                or profile_gen != self.get_profile_gen()
-                or index_gen != self._dup_index_gen
-            ):
+            if self.anki_closing():
+                return
+            if index_gen != self._dup_index_gen:
+                self._rewarm_duplicate_index_in_review()
                 return
             self._dup_index = index
             self._dup_index_dirty = False
 
-        def fail(_error: Exception) -> None:
+        def fail(error: Exception) -> None:
+            print(f"Jiten Suite: duplicate index build failed: {type(error).__name__}: {error}")
+            if profile_gen != self.get_profile_gen():
+                return
             self._dup_index_building = False
 
         self.run_with_collection(op, ok, fail)
+
+    def _rewarm_duplicate_index_in_review(self) -> None:
+        """Rebuilds a discarded index in the background so the next answer doesn't have to."""
+        if getattr(self.mw, "state", None) == "review" and (self._dup_index is None or self._dup_index_dirty):
+            self._warm_duplicate_index_async()
 
     def on_state_change(self, new_state: str, old_state: str) -> None:
         if self.anki_closing():
@@ -678,18 +728,51 @@ class DeckToolsController:
             return
         self._capture_pre_sync_revlog(col, self.get_profile_name())
 
-    def _run_sync_duplicate_catchup(
+    @staticmethod
+    def _filter_connected_reviewed_cids(
+        col: Any,
+        reviewed_cids: list[int],
+        connected_dids: set[int],
+    ) -> list[int]:
+        if col is None or not reviewed_cids or not connected_dids:
+            return []
+        ordered = list(dict.fromkeys(int(c) for c in reviewed_cids if int(c or 0) > 0))
+        if not ordered:
+            return []
+        eligible: set[int] = set()
+        for chunk in iter_chunks(ordered, 500):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = col.db.all(
+                f"select id, did, odid from cards where id in ({placeholders}) and reps > 0 and type != 0",
+                *chunk,
+            )
+            for cid_raw, did_raw, odid_raw in rows:
+                home_did = int(odid_raw or 0) or int(did_raw or 0)
+                if home_did in connected_dids:
+                    eligible.add(int(cid_raw))
+        return [cid for cid in ordered if cid in eligible]
+
+    def _remove_pending_sync_cids(self, profile: str, processed_cids: list[int]) -> None:
+        if not processed_cids:
+            return
+        existing = self._get_pending_sync_cids(profile)
+        if not existing:
+            return
+        drop = {int(c) for c in processed_cids}
+        remaining = [cid for cid in existing if cid not in drop]
+        if len(remaining) != len(existing):
+            self._set_pending_sync_cids(profile, remaining)
+
+    def _apply_sync_duplicate_catchup(
         self,
         col: Any,
         settings: Settings,
         profile: str,
         reviewed_cids: list[int],
+        index: DuplicateNewCardIndex,
     ) -> list[int]:
-        if not reviewed_cids:
-            return []
-        index = self._build_duplicate_index(col, settings, profile)
         connected_dids = set(index.deck_ids)
-        if not connected_dids:
+        if not connected_dids or not reviewed_cids:
             return []
         cross_nt = bool(settings.deck_tools.auto_suspend_cross_notetype)
         cross_ords = allowed_cross_notetype_ords(col, settings) if cross_nt else None
@@ -726,6 +809,125 @@ class DeckToolsController:
             )
         return suspended
 
+    def _run_sync_duplicate_catchup(
+        self,
+        col: Any,
+        settings: Settings,
+        profile: str,
+        reviewed_cids: list[int],
+    ) -> list[int]:
+        if not reviewed_cids:
+            return []
+        connected_dids, note_word_ids, deck_field_maps = self._load_duplicate_index_inputs(col, settings, profile)
+        if not connected_dids:
+            return []
+        relevant_cids = self._filter_connected_reviewed_cids(col, reviewed_cids, connected_dids)
+        if not relevant_cids:
+            return []
+        index = build_duplicate_new_card_index(
+            col,
+            connected_dids,
+            settings,
+            note_word_ids=note_word_ids,
+            deck_field_maps=deck_field_maps,
+        )
+        return self._apply_sync_duplicate_catchup(col, settings, profile, relevant_cids, index)
+
+    def _dispatch_sync_duplicate_catchup(
+        self,
+        col: Any,
+        settings: Settings,
+        profile: str,
+        reviewed_cids: list[int],
+        *,
+        clear_pending: bool,
+    ) -> list[int]:
+        if not reviewed_cids:
+            if clear_pending:
+                self._set_pending_sync_cids(profile, [])
+            return []
+        if self.run_with_collection is None:
+            suspended = self._run_sync_duplicate_catchup(col, settings, profile, reviewed_cids)
+            if clear_pending:
+                self._remove_pending_sync_cids(profile, reviewed_cids)
+            return suspended
+
+        index_inputs = self._load_duplicate_index_inputs(col, settings, profile)
+        connected_dids, note_word_ids, deck_field_maps = index_inputs
+        relevant_cids = (
+            self._filter_connected_reviewed_cids(col, reviewed_cids, connected_dids)
+            if connected_dids
+            else []
+        )
+        if not relevant_cids:
+            if clear_pending:
+                self._remove_pending_sync_cids(profile, reviewed_cids)
+            return []
+
+        # Persist relevant incoming cids before launching background indexing so closing or errors never drop them.
+        existing_pending = self._get_pending_sync_cids(profile)
+        dropped_irrelevant = set(reviewed_cids) - set(relevant_cids)
+        merged_pending = [cid for cid in existing_pending if cid not in dropped_irrelevant] + relevant_cids
+        self._set_pending_sync_cids(profile, merged_pending)
+
+        if self._sync_catchup_inflight:
+            self._sync_catchup_rerun = True
+            return []
+
+        profile_gen = self.get_profile_gen()
+        index_gen = self._dup_index_gen
+        batch_cids = list(relevant_cids)
+        self._sync_catchup_inflight = True
+
+        def op(bg_col: Any) -> DuplicateNewCardIndex:
+            return build_duplicate_new_card_index(
+                bg_col,
+                connected_dids,
+                settings,
+                note_word_ids=note_word_ids,
+                deck_field_maps=deck_field_maps,
+            )
+
+        def ok(index: DuplicateNewCardIndex) -> None:
+            if profile_gen != self.get_profile_gen():
+                return
+            self._sync_catchup_inflight = False
+            if self.anki_closing():
+                return
+            live_col = getattr(self.mw, "col", None)
+            live_settings = self.get_settings()
+            if live_col is None or not self._auto_suspend_active(live_settings):
+                return
+            # Links or settings changed while indexing (e.g. a deck was unlinked): start over with the
+            # current ones. Anki also refreshes after every sync, so the generation alone isn't enough.
+            live_inputs = self._load_duplicate_index_inputs(live_col, live_settings, profile)
+            if live_inputs != index_inputs or live_settings != settings:
+                self._sync_catchup_rerun = False
+                self.drain_pending_sync_catchup()
+                return
+            if index_gen == self._dup_index_gen:
+                self._dup_index = index
+                self._dup_index_dirty = False
+            # Turning the option off clears pending reviews, even if it's back on by now.
+            pending = set(self._get_pending_sync_cids(profile))
+            still_pending = [cid for cid in batch_cids if cid in pending]
+            if still_pending:
+                self._apply_sync_duplicate_catchup(live_col, live_settings, profile, still_pending, index)
+                self._remove_pending_sync_cids(profile, still_pending)
+            if self._sync_catchup_rerun:
+                self._sync_catchup_rerun = False
+                self.drain_pending_sync_catchup()
+
+        def fail(error: Exception) -> None:
+            print(f"Jiten Suite: post-sync duplicate check failed: {type(error).__name__}: {error}")
+            if profile_gen != self.get_profile_gen():
+                return
+            self._sync_catchup_inflight = False
+            self._sync_catchup_rerun = False
+
+        self.run_with_collection(op, ok, fail)
+        return []
+
     def drain_pending_sync_catchup(self) -> list[int]:
         """Processes incoming remote reviews that arrived during a previous closing sync."""
         if self.anki_closing():
@@ -740,9 +942,7 @@ class DeckToolsController:
         pending = self._get_pending_sync_cids(profile)
         if not pending:
             return []
-        suspended = self._run_sync_duplicate_catchup(col, settings, profile, pending)
-        self._set_pending_sync_cids(profile, [])
-        return suspended
+        return self._dispatch_sync_duplicate_catchup(col, settings, profile, pending, clear_pending=True)
 
     def on_anki_sync_finished(self) -> list[int]:
         self.invalidate_duplicate_index()
@@ -789,10 +989,13 @@ class DeckToolsController:
                 if cid not in seen_cids:
                     seen_cids.add(cid)
                     new_cids.append(cid)
-        suspended = self._run_sync_duplicate_catchup(col, settings, profile, new_cids)
-        if pending:
-            self._set_pending_sync_cids(profile, [])
-        return suspended
+        return self._dispatch_sync_duplicate_catchup(
+            col,
+            settings,
+            profile,
+            new_cids,
+            clear_pending=bool(pending),
+        )
 
     def _notify_status_changed(self) -> None:
         if self.on_status_changed is not None:
@@ -893,7 +1096,7 @@ class DeckToolsController:
             not self._in_auto_suspend
             and not is_reviewer_answer
             and not redone_auto_suspend
-            and self._dup_index is not None
+            and (self._dup_index is not None or self._dup_index_building or self._sync_catchup_inflight)
             and (
                 getattr(changes, "note", False)
                 or getattr(changes, "deck", False)
@@ -902,6 +1105,7 @@ class DeckToolsController:
             )
         ):
             self.invalidate_duplicate_index()
+            self._rewarm_duplicate_index_in_review()
 
     def _revert_batch(self, batch_id: int) -> RevertResult:
         col = getattr(self.mw, "col", None)
@@ -1018,6 +1222,7 @@ class DeckToolsController:
         dlg.show()
 
     def _on_reorder_dialog_closed(self, _result: int) -> None:
+        self._reorder_seq += 1
         self._reorder_dialog = None
 
     def _fetch_custom_lists(self, done: Callable[[bool, Any], None]) -> None:
@@ -1084,59 +1289,78 @@ class DeckToolsController:
             done(False, problem)
             return
 
-        deck_field_maps = (
-            self.imported_store.deck_field_maps(self.get_profile_name(), col)
-            if self.imported_store is not None
-            else {}
-        )
-
-        deck_name, candidates = collect_reposition_candidates(
-            col,
-            deck_id,
-            settings,
-            include_subdecks=include_subdecks,
-            deck_field_maps=deck_field_maps,
-        )
-        if not candidates:
-            done(
-                True,
-                RepositionPlan(
-                    deck_id=deck_id,
-                    deck_name=deck_name,
-                    source_label=source_label,
-                    total_new_cards=0,
-                    matched_count=0,
-                    unmatched_count=0,
-                    changed_count=0,
-                ),
-            )
-            return
-
+        profile = self.get_profile_name()
         gen = self.get_profile_gen()
+        self._reorder_seq += 1
+        req_seq = self._reorder_seq
+        links = self.imported_store.load(profile) if self.imported_store is not None else []
 
-        def work() -> RepositionPlan:
-            table = self._load_frequency_table(settings, source_key)
-            return plan_reposition(
+        def run_local_scan(target_col: Any) -> tuple[str, list[Any]]:
+            deck_field_maps = (
+                ImportedDeckStore.deck_field_maps_from_links(links, target_col)
+                if self.imported_store is not None
+                else {}
+            )
+            return collect_reposition_candidates(
+                target_col,
                 deck_id,
-                deck_name,
-                source_label,
-                candidates,
-                table,
+                settings,
                 include_subdecks=include_subdecks,
+                deck_field_maps=deck_field_maps,
             )
 
-        def ok(plan: RepositionPlan) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+        def after_local_scan(scan_result: tuple[str, list[Any]]) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._reorder_seq:
                 return
-            done(True, plan)
-
-        def fail(error: Exception) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+            deck_name, candidates = scan_result
+            if not candidates:
+                done(
+                    True,
+                    RepositionPlan(
+                        deck_id=deck_id,
+                        deck_name=deck_name,
+                        source_label=source_label,
+                        total_new_cards=0,
+                        matched_count=0,
+                        unmatched_count=0,
+                        changed_count=0,
+                    ),
+                )
                 return
-            msg = str(error) if isinstance(error, JitenError) else f"Couldn't load frequency list: {error}"
-            done(False, msg)
 
-        self.run_background(work, ok, fail)
+            def work() -> RepositionPlan:
+                table = self._load_frequency_table(settings, source_key)
+                return plan_reposition(
+                    deck_id,
+                    deck_name,
+                    source_label,
+                    candidates,
+                    table,
+                    include_subdecks=include_subdecks,
+                )
+
+            def ok(plan: RepositionPlan) -> None:
+                if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._reorder_seq:
+                    return
+                done(True, plan)
+
+            def fail(error: Exception) -> None:
+                if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._reorder_seq:
+                    return
+                msg = str(error) if isinstance(error, JitenError) else f"Couldn't load frequency list: {error}"
+                done(False, msg)
+
+            self.run_background(work, ok, fail)
+
+        def local_scan_failed(error: Exception) -> None:
+            if gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._reorder_seq:
+                return
+            done(False, f"Couldn't scan deck: {error}")
+
+        if self.run_with_collection is not None:
+            self.run_with_collection(run_local_scan, after_local_scan, local_scan_failed)
+        else:
+            after_local_scan(run_local_scan(col))
 
     def _apply_reorder_plan(self, plan: RepositionPlan) -> RepositionResult:
         col = getattr(self.mw, "col", None)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable
@@ -392,23 +393,82 @@ class ImportedDeckStore:
         self.root_dir = root_dir
         self._on_corrupt_backup = on_corrupt_backup
         self._backed_up_corrupt: set[str] = set()
+        self._cache_lock = threading.Lock()
+        self._raw_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+        self._links_cache: dict[str, tuple[tuple[int, int, int], tuple[ImportedDeckLink, ...]]] = {}
 
     def _path(self, profile_name: str) -> str:
         return os.path.join(self.root_dir, f"imported_decks_{_profile_slug(profile_name)}.json")
 
+    @staticmethod
+    def _file_stat_key(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+
+    def _write_doc(
+        self,
+        path: str,
+        doc: dict[str, Any],
+        links: list[ImportedDeckLink] | None = None,
+    ) -> None:
+        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        write_atomic(path, payload)
+        self._backed_up_corrupt.discard(path)
+        stat_after = self._file_stat_key(path)
+        with self._cache_lock:
+            if stat_after is None:
+                self._raw_cache.pop(path, None)
+                self._links_cache.pop(path, None)
+                return
+            prev_raw = self._raw_cache.get(path)
+            prev_links = self._links_cache.get(path)
+            self._raw_cache[path] = (stat_after, doc)
+            if links is not None:
+                self._links_cache[path] = (stat_after, tuple(links))
+            elif prev_raw is not None and prev_links is not None and prev_links[0] == prev_raw[0]:
+                self._links_cache[path] = (stat_after, prev_links[1])
+            else:
+                self._links_cache.pop(path, None)
+
+    def _invalidate_cache(self, path: str) -> None:
+        with self._cache_lock:
+            self._raw_cache.pop(path, None)
+            self._links_cache.pop(path, None)
+
     def _read_raw_checked(self, profile_name: str) -> tuple[dict[str, Any], bool]:
         path = self._path(profile_name)
+        stat_key = self._file_stat_key(path)
+        if stat_key is not None:
+            with self._cache_lock:
+                cached = self._raw_cache.get(path)
+                if cached is not None and cached[0] == stat_key:
+                    return cached[1], False
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 parsed = json.load(handle)
         except FileNotFoundError:
+            self._invalidate_cache(path)
             return {}, False
         except (OSError, ValueError):
+            self._invalidate_cache(path)
             return {}, True
         if not isinstance(parsed, dict):
+            self._invalidate_cache(path)
             return {}, True
         if "decks" in parsed and not isinstance(parsed.get("decks"), list):
+            self._invalidate_cache(path)
             return {}, True
+        # Sync reads this file on a background thread. Skip caching when a save landed mid-read,
+        # so old contents are never cached under the new file's stat key.
+        if stat_key is not None and self._file_stat_key(path) == stat_key:
+            with self._cache_lock:
+                self._raw_cache[path] = (stat_key, parsed)
+                cached_links = self._links_cache.get(path)
+                if cached_links is not None and cached_links[0] != stat_key:
+                    self._links_cache.pop(path, None)
         return parsed, False
 
     def _backup_corrupt_file(self, profile_name: str) -> str | None:
@@ -440,7 +500,17 @@ class ImportedDeckStore:
         return parsed
 
     def load(self, profile_name: str) -> list[ImportedDeckLink]:
-        parsed = self._read_raw(profile_name)
+        path = self._path(profile_name)
+        stat_key = self._file_stat_key(path)
+        if stat_key is not None:
+            with self._cache_lock:
+                cached = self._links_cache.get(path)
+                if cached is not None and cached[0] == stat_key:
+                    return list(cached[1])
+        parsed, corrupt = self._read_raw_checked(profile_name)
+        if corrupt:
+            self._backup_corrupt_file(profile_name)
+            return []
         raw_items = parsed.get("decks")
         if not isinstance(raw_items, list):
             return []
@@ -449,6 +519,9 @@ class ImportedDeckStore:
             link = ImportedDeckLink.from_dict(item)
             if link is not None:
                 links.append(link)
+        if stat_key is not None and self._file_stat_key(path) == stat_key:
+            with self._cache_lock:
+                self._links_cache[path] = (stat_key, tuple(links))
         return links
 
     def save(self, profile_name: str, links: list[ImportedDeckLink]) -> None:
@@ -478,9 +551,7 @@ class ImportedDeckStore:
             }
             if kept_study:
                 doc["remote_study_counts"] = kept_study
-        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_atomic(path, payload)
-        self._backed_up_corrupt.discard(path)
+        self._write_doc(path, doc, links=links)
 
     def load_update_cache(self, profile_name: str) -> tuple[float, dict[int, tuple[int, int]]]:
         """Returns (last_checked_epoch, {jiten_deck_id: (unique_word_count, children_deck_count)})."""
@@ -527,10 +598,7 @@ class ImportedDeckStore:
             doc["last_study_update_check"] = float(existing["last_study_update_check"])
         if isinstance(existing.get("remote_study_counts"), dict):
             doc["remote_study_counts"] = existing["remote_study_counts"]
-        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        path = self._path(profile_name)
-        write_atomic(path, payload)
-        self._backed_up_corrupt.discard(path)
+        self._write_doc(self._path(profile_name), doc)
 
     def load_study_update_cache(self, profile_name: str) -> tuple[float, dict[int, int]]:
         parsed = self._read_raw(profile_name)
@@ -573,17 +641,18 @@ class ImportedDeckStore:
             doc["last_update_check"] = float(existing["last_update_check"])
         if isinstance(existing.get("remote_counts"), dict):
             doc["remote_counts"] = existing["remote_counts"]
-        payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        path = self._path(profile_name)
-        write_atomic(path, payload)
-        self._backed_up_corrupt.discard(path)
+        self._write_doc(self._path(profile_name), doc)
 
-    def note_word_ids_map(self, profile_name: str) -> dict[int, tuple[int, int]]:
+    @staticmethod
+    def note_word_ids_from_links(links: Iterable[ImportedDeckLink]) -> dict[int, tuple[int, int]]:
         out: dict[int, tuple[int, int]] = {}
-        for link in self.load(profile_name):
+        for link in links:
             if link.imported_note_word_ids:
                 out.update(link.imported_note_word_ids)
         return out
+
+    def note_word_ids_map(self, profile_name: str) -> dict[int, tuple[int, int]]:
+        return self.note_word_ids_from_links(self.load(profile_name))
 
     @staticmethod
     def _matches_link(existing_item: ImportedDeckLink, target: ImportedDeckLink) -> bool:
@@ -683,9 +752,12 @@ class ImportedDeckStore:
                 pass
         return live
 
-    def deck_field_maps(self, profile_name: str, col: Any = None) -> dict[tuple[int, int], dict[str, str]]:
+    @staticmethod
+    def deck_field_maps_from_links(
+        links: Iterable[ImportedDeckLink],
+        col: Any = None,
+    ) -> dict[tuple[int, int], dict[str, str]]:
         """Returns {(anki_deck_id, target_notetype_id): field_map} for linked custom-notetype decks (including subdecks)."""
-        links = self.load(profile_name)
         exact: dict[tuple[int, int], dict[str, str]] = {}
         inherited: dict[tuple[int, int], dict[str, str]] = {}
         for link in links:
@@ -701,3 +773,7 @@ class ImportedDeckStore:
         out = dict(inherited)
         out.update(exact)
         return out
+
+    def deck_field_maps(self, profile_name: str, col: Any = None) -> dict[tuple[int, int], dict[str, str]]:
+        """Returns {(anki_deck_id, target_notetype_id): field_map} for linked custom-notetype decks (including subdecks)."""
+        return self.deck_field_maps_from_links(self.load(profile_name), col)

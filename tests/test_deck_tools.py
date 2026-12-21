@@ -1567,6 +1567,377 @@ class DeckToolsControllerTests(unittest.TestCase):
             self.assertEqual(ctrl.on_reviewer_did_answer_card(self.col.get_card(a_cid), 3), [b_cid])
             self.assertEqual(self.col.get_card(b_cid).queue, -1)
 
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_duplicate_index_inputs_loads_links_once(self):
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+        from jiten_suite.settings import DeckToolsSettings, Settings
+
+        did_a = int(self.col.decks.id("Once A"))
+        with tempfile.TemporaryDirectory() as tmp:
+            imp_store = ImportedDeckStore(tmp)
+            imp_store.record(
+                "User 1",
+                ImportedDeckLink(
+                    anki_deck_id=did_a,
+                    jiten_deck_id=801,
+                    anki_deck_name="Once A",
+                    imported_note_word_ids={123: (99, 0)},
+                    target_notetype_id=55,
+                    field_map={"Front": "Expression"},
+                ),
+            )
+            cold_store = ImportedDeckStore(tmp)
+            settings = Settings(
+                setup_done=True,
+                deck_tools=DeckToolsSettings(enabled=True, auto_suspend_duplicates=True),
+            )
+            mw = SimpleNamespace(col=self.col, state="deckBrowser", reset=lambda: None)
+            ctrl = DeckToolsController(
+                mw=mw,
+                store=self.store,
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_name=lambda: "User 1",
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                notify=lambda _m, _p=0: None,
+                run_background=lambda *_a: None,
+                imported_store=cold_store,
+            )
+            live_calls = 0
+            real_live = cold_store.live_links
+
+            def counting_live(*args, **kwargs):
+                nonlocal live_calls
+                live_calls += 1
+                return real_live(*args, **kwargs)
+
+            with patch.object(cold_store, "live_links", side_effect=counting_live):
+                dids, note_ids, field_maps = ctrl._load_duplicate_index_inputs(self.col, settings, "User 1")
+            self.assertEqual(live_calls, 1)
+            self.assertIn(did_a, dids)
+            self.assertEqual(note_ids, {123: (99, 0)})
+            self.assertEqual(field_maps, {(did_a, 55): {"Front": "Expression"}})
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_auto_suspend_post_sync_async_background_index_pre_filter_and_retry(self):
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+        from jiten_suite.settings import DeckToolsSettings, Settings
+
+        model = self._add_jp_notetype("JitenAsyncSync", two_templates=False)
+        d_a = int(self.col.decks.id("Async A"))
+        d_b = int(self.col.decks.id("Async B"))
+        d_unrelated = int(self.col.decks.id("Async Unrelated"))
+
+        _, neko_a = self._add_jp_note(model, d_a, "猫<!-- jiten:901:0 -->", "ねこ", "cat")
+        _, neko_b = self._add_jp_note(model, d_b, "猫<!-- jiten:901:0 -->", "ねこ", "cat")
+        _, inu_a = self._add_jp_note(model, d_a, "犬<!-- jiten:902:0 -->", "いぬ", "dog")
+        _, inu_b = self._add_jp_note(model, d_b, "犬<!-- jiten:902:0 -->", "いぬ", "dog")
+        _, un_c = self._add_jp_note(model, d_unrelated, "魚<!-- jiten:903:0 -->", "さかな", "fish")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            imp_store = ImportedDeckStore(tmp)
+            imp_store.record("User 1", ImportedDeckLink(anki_deck_id=d_a, jiten_deck_id=9010, anki_deck_name="Async A"))
+            imp_store.record("User 1", ImportedDeckLink(anki_deck_id=d_b, jiten_deck_id=9011, anki_deck_name="Async B"))
+
+            settings = Settings(
+                setup_done=True,
+                sync_enabled=False,
+                deck_tools=DeckToolsSettings(enabled=True, auto_suspend_duplicates=True),
+            )
+            queued_ops: list[tuple[Any, Any, Any]] = []
+            closing = [False]
+            mw = SimpleNamespace(col=self.col, state="deckBrowser", reset=lambda: None)
+            ctrl = DeckToolsController(
+                mw=mw,
+                store=self.store,
+                get_settings=lambda: settings,
+                save_settings=lambda _s: None,
+                get_profile_name=lambda: "User 1",
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: closing[0],
+                open_settings=lambda: None,
+                notify=lambda _m, _p=0: None,
+                run_background=lambda *_a: None,
+                run_with_collection=lambda op, ok, fail: queued_ops.append((op, ok, fail)),
+                imported_store=imp_store,
+            )
+            ctrl.on_profile_open()
+            enabled_at = self.store.get_meta("dup_cursor:User 1")["enabled_at_ms"]
+
+            # 1) Incoming review in an UNCONNECTED deck skips the background index build completely.
+            ctrl.on_anki_sync_will_start()
+            self.col.db.execute("update cards set reps = 1, queue = 1, type = 1 where id = ?", un_c[0])
+            self.col.db.execute(
+                "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)"
+                " values (?, ?, -1, 3, -600, 0, 0, 1000, 0)",
+                enabled_at + 1000,
+                un_c[0],
+            )
+            ctrl.on_anki_sync_finished()
+            self.assertEqual(len(queued_ops), 0)
+            self.assertEqual(ctrl._get_pending_sync_cids("User 1"), [])
+
+            # 2) Connected incoming review schedules background QueryOp without blocking or mutating synchronously.
+            ctrl.on_anki_sync_will_start()
+            self.col.db.execute("update cards set reps = 1, queue = 1, type = 1 where id = ?", neko_a[0])
+            self.col.db.execute(
+                "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)"
+                " values (?, ?, -1, 3, -600, 0, 0, 1000, 0)",
+                enabled_at + 2000,
+                neko_a[0],
+            )
+            ctrl.on_anki_sync_finished()
+            self.assertEqual(len(queued_ops), 1)
+            self.assertEqual(self.col.get_card(neko_b[0]).queue, 0)
+            self.assertEqual(ctrl._get_pending_sync_cids("User 1"), [neko_a[0]])
+
+            # 3) If the background op fails, pending_cids stays preserved for retry.
+            _op0, _ok0, fail0 = queued_ops.pop(0)
+            fail0(RuntimeError("temporary failure"))
+            self.assertEqual(ctrl._get_pending_sync_cids("User 1"), [neko_a[0]])
+            self.assertEqual(self.col.get_card(neko_b[0]).queue, 0)
+
+            # 4) Retry via drain_pending_sync_catchup; while in flight, a second sync queues a rerun for inu_a.
+            ctrl.drain_pending_sync_catchup()
+            self.assertEqual(len(queued_ops), 1)
+
+            ctrl.on_anki_sync_will_start()
+            self.col.db.execute("update cards set reps = 1, queue = 1, type = 1 where id = ?", inu_a[0])
+            self.col.db.execute(
+                "insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type)"
+                " values (?, ?, -1, 3, -600, 0, 0, 1000, 0)",
+                enabled_at + 3000,
+                inu_a[0],
+            )
+            ctrl.on_anki_sync_finished()
+            # Still only 1 in-flight op; rerun is deferred until the first finishes.
+            self.assertEqual(len(queued_ops), 1)
+            self.assertEqual(sorted(ctrl._get_pending_sync_cids("User 1")), sorted([neko_a[0], inu_a[0]]))
+
+            # Completing op 1 suspends neko_b and automatically queues op 2 for inu_a.
+            op1, ok1, _fail1 = queued_ops.pop(0)
+            ok1(op1(self.col))
+            self.assertEqual(self.col.get_card(neko_b[0]).queue, -1)
+            self.assertEqual(self.col.get_card(inu_b[0]).queue, 0)
+            self.assertEqual(len(queued_ops), 1)
+            self.assertEqual(ctrl._get_pending_sync_cids("User 1"), [inu_a[0]])
+
+            # Completing op 2 suspends inu_b, warms _dup_index, and clears pending_cids.
+            op2, ok2, _fail2 = queued_ops.pop(0)
+            ok2(op2(self.col))
+            self.assertEqual(self.col.get_card(inu_b[0]).queue, -1)
+            self.assertEqual(ctrl._get_pending_sync_cids("User 1"), [])
+            self.assertIsNotNone(ctrl._dup_index)
+            self.assertFalse(ctrl._dup_index_dirty)
+
+    def _deferred_dup_controller(self, link_dir: str, *, state: str = "deckBrowser"):
+        """Two linked decks sharing one word, with background work held in `ops` until a test runs it."""
+        from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
+
+        model = self._add_jp_notetype("JitenDeferred", two_templates=False)
+        d_a = int(self.col.decks.id("Deferred A"))
+        d_b = int(self.col.decks.id("Deferred B"))
+        _, src = self._add_jp_note(model, d_a, "猫<!-- jiten:950:0 -->", "ねこ", "cat")
+        _, dup = self._add_jp_note(model, d_b, "猫<!-- jiten:950:0 -->", "ねこ", "cat")
+        links = ImportedDeckStore(link_dir)
+        links.record("User 1", ImportedDeckLink(anki_deck_id=d_a, jiten_deck_id=1, anki_deck_name="Deferred A"))
+        links.record("User 1", ImportedDeckLink(anki_deck_id=d_b, jiten_deck_id=2, anki_deck_name="Deferred B"))
+        env = SimpleNamespace(
+            settings=Settings(
+                setup_done=True,
+                sync_enabled=False,
+                deck_tools=DeckToolsSettings(enabled=True, auto_suspend_duplicates=True),
+            ),
+            links=links, ops=[], gen=1, d_a=d_a, d_b=d_b, src=src[0], dup=dup[0],
+        )
+        env.mw = SimpleNamespace(col=self.col, state=state, reviewer=object(), reset=lambda: None)
+        env.ctrl = DeckToolsController(
+            mw=env.mw,
+            store=self.store,
+            get_settings=lambda: env.settings,
+            save_settings=lambda _s: None,
+            get_profile_name=lambda: "User 1",
+            get_profile_gen=lambda: env.gen,
+            anki_closing=lambda: False,
+            open_settings=lambda: None,
+            notify=lambda *_a: None,
+            run_background=lambda *_a: None,
+            run_with_collection=lambda op, ok, fail: env.ops.append((op, ok, fail)),
+            imported_store=links,
+        )
+        return env
+
+    def _start_deferred_catchup(self, env):
+        card = self.col.get_card(env.src)
+        card.start_timer()
+        self.col.sched.answerCard(card, 3)
+        env.ctrl._dispatch_sync_duplicate_catchup(self.col, env.settings, "User 1", [env.src], clear_pending=False)
+        op, ok, _fail = env.ops.pop()
+        return ok, op(self.col)
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_sync_catchup_discards_index_when_deck_unlinked_meanwhile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._deferred_dup_controller(tmp)
+            ok, index = self._start_deferred_catchup(env)
+            env.links.remove_for_anki_deck("User 1", env.d_b)
+            env.ctrl.invalidate_duplicate_index()
+            ok(index)
+            self.assertEqual(self.col.get_card(env.dup).queue, 0)
+            self.assertEqual(len(env.ops), 1)
+            op, ok2, _fail = env.ops.pop()
+            ok2(op(self.col))
+            self.assertEqual(self.col.get_card(env.dup).queue, 0)
+            self.assertEqual(env.ops, [])
+            self.assertEqual(env.ctrl._get_pending_sync_cids("User 1"), [])
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_sync_catchup_skips_reviews_cleared_by_toggling_the_option(self):
+        from copy import deepcopy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._deferred_dup_controller(tmp)
+            ok, index = self._start_deferred_catchup(env)
+            enabled = env.settings
+            disabled = deepcopy(enabled)
+            disabled.deck_tools.auto_suspend_duplicates = False
+            # Off and on again while the check runs: settings match again, but older reviews no longer count.
+            for previous, current in ((enabled, disabled), (disabled, enabled)):
+                env.settings = current
+                env.ctrl.on_settings_saved(previous, current)
+            ok(index)
+            self.assertEqual(self.col.get_card(env.dup).queue, 0)
+            self.assertEqual(env.ctrl._get_pending_sync_cids("User 1"), [])
+            self.assertEqual(env.ops, [])
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_sync_catchup_applies_once_after_ankis_own_refresh(self):
+        everything = SimpleNamespace(card=True, note=True, deck=True, notetype=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._deferred_dup_controller(tmp)
+            ok, index = self._start_deferred_catchup(env)
+            # Anki calls mw.reset() right after sync_did_finish. That must not force a second rebuild,
+            # but the index may be outdated by then, so it isn't kept.
+            env.ctrl.on_operation_did_execute(everything, None)
+            ok(index)
+            self.assertEqual(self.col.get_card(env.dup).queue, -1)
+            self.assertEqual(env.ops, [])
+            self.assertIsNone(env.ctrl._dup_index)
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_duplicate_index_can_warm_again_after_profile_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._deferred_dup_controller(tmp)
+            env.ctrl._warm_duplicate_index_async()
+            op, old_ok, _fail = env.ops.pop()
+            index = op(self.col)
+            env.gen += 1
+            env.ctrl.on_profile_close()
+            env.gen += 1
+            env.ctrl.on_profile_open()
+            env.ctrl._warm_duplicate_index_async()
+            self.assertEqual(len(env.ops), 1)
+            # The old profile's late callback must not clear the new profile's flag or set its index.
+            old_ok(index)
+            self.assertTrue(env.ctrl._dup_index_building)
+            self.assertIsNone(env.ctrl._dup_index)
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_duplicate_index_rewarms_in_background_after_mid_review_change(self):
+        buried = SimpleNamespace(card=True, note=False, deck=False, notetype=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._deferred_dup_controller(tmp, state="review")
+            env.ctrl.on_state_change("review", "deckBrowser")
+            op, ok, _fail = env.ops.pop()
+            ok(op(self.col))
+            self.assertIsNotNone(env.ctrl._dup_index)
+
+            env.ctrl.on_operation_did_execute(buried, None)
+            self.assertEqual(len(env.ops), 1)
+            op, ok, _fail = env.ops.pop()
+            index = op(self.col)
+            # Another change while building makes that result outdated, so it rebuilds once more.
+            env.ctrl.on_operation_did_execute(buried, None)
+            self.assertEqual(env.ops, [])
+            ok(index)
+            self.assertIsNone(env.ctrl._dup_index)
+            self.assertEqual(len(env.ops), 1)
+            op, ok, _fail = env.ops.pop()
+            ok(op(self.col))
+            self.assertIsNotNone(env.ctrl._dup_index)
+
+            # Outside review nothing is rebuilt until it's needed.
+            env.mw.state = "deckBrowser"
+            env.ctrl.on_operation_did_execute(buried, None)
+            self.assertEqual(env.ops, [])
+
+    @unittest.skipIf(DeckToolsController is None, "aqt.qt not installed")
+    def test_suspend_known_and_reorder_scans_run_in_background_and_drop_stale(self):
+        from jiten_suite.settings import DeckToolsSettings, Settings
+
+        model = self._add_jp_notetype("JitenBgScan", two_templates=False)
+        did = int(self.col.decks.id("BgScanDeck"))
+        self._add_jp_note(model, did, "猫<!-- jiten:101:0 -->", "ねこ", "cat")
+
+        settings = Settings(
+            api_key="test-key",
+            setup_done=True,
+            deck_tools=DeckToolsSettings(enabled=True),
+        )
+        col_ops: list[tuple[Any, Any, Any]] = []
+        net_ops: list[tuple[Any, Any, Any]] = []
+        mw = SimpleNamespace(col=self.col, state="deckBrowser", reset=lambda: None)
+        ctrl = DeckToolsController(
+            mw=mw,
+            store=self.store,
+            get_settings=lambda: settings,
+            save_settings=lambda _s: None,
+            get_profile_name=lambda: "User 1",
+            get_profile_gen=lambda: 1,
+            anki_closing=lambda: False,
+            open_settings=lambda: None,
+            notify=lambda _m, _p=0: None,
+            run_background=lambda work, ok, fail: net_ops.append((work, ok, fail)),
+            run_with_collection=lambda op, ok, fail: col_ops.append((op, ok, fail)),
+        )
+
+        # 1) Suspend Known scan runs local collection scan inside run_with_collection.
+        scan_results: list[tuple[bool, Any]] = []
+        ctrl._run_scan(did, True, True, True, False, False, lambda ok, payload: scan_results.append((ok, payload)))
+        self.assertEqual(len(col_ops), 1)
+        self.assertEqual(len(net_ops), 0)
+
+        # Starting a second scan supersedes the first; completing the stale first scan must not kick off network work.
+        ctrl._run_scan(did, True, True, True, False, False, lambda ok, payload: scan_results.append((ok, payload)))
+        self.assertEqual(len(col_ops), 2)
+        stale_op, stale_ok, _ = col_ops.pop(0)
+        stale_ok(stale_op(self.col))
+        self.assertEqual(len(net_ops), 0)
+        self.assertEqual(scan_results, [])
+
+        # Completing the active scan queues the Jiten network step.
+        live_op, live_ok, _ = col_ops.pop(0)
+        live_ok(live_op(self.col))
+        self.assertEqual(len(net_ops), 1)
+
+        # 2) Reorder preview also runs local collection scan inside run_with_collection and drops stale scans.
+        net_ops.clear()
+        reorder_results: list[tuple[bool, Any]] = []
+        ctrl._run_reorder_preview(did, True, "global", "Global", lambda ok, p: reorder_results.append((ok, p)))
+        ctrl._run_reorder_preview(did, True, "global", "Global", lambda ok, p: reorder_results.append((ok, p)))
+        self.assertEqual(len(col_ops), 2)
+        self.assertEqual(len(net_ops), 0)
+
+        stale_r_op, stale_r_ok, _ = col_ops.pop(0)
+        stale_r_ok(stale_r_op(self.col))
+        self.assertEqual(len(net_ops), 0)
+
+        live_r_op, live_r_ok, _ = col_ops.pop(0)
+        live_r_ok(live_r_op(self.col))
+        self.assertEqual(len(net_ops), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

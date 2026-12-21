@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from ..anki_helpers import (
     find_sync_mapping,
@@ -245,7 +245,7 @@ def collect_new_deck_cards(
     note_word_ids: dict[int, tuple[int, int]] | None = None,
     deck_field_maps: dict[tuple[int, int], dict[str, str]] | None = None,
 ) -> DeckNewScan:
-    """Scans all unreviewed new cards (queue == 0, type == 0) in a deck on the main thread."""
+    """Scans all unreviewed new cards (queue == 0, type == 0) in a deck."""
     ts = time.time() if now is None else now
     deck_obj = col.decks.get(int(deck_id), default=False) if col is not None else False
     deck_name = str(deck_obj.get("name") or "") if isinstance(deck_obj, dict) else ""
@@ -650,13 +650,18 @@ def connected_jiten_deck_ids(
     settings: Settings,
     imported_store: Any,
     profile: str,
+    *,
+    links: Iterable[Any] | None = None,
 ) -> set[int]:
     """Returns all Anki deck IDs (including subdecks) connected to Jiten via Importer or Sync."""
     if col is None:
         return set()
     dids: set[int] = set()
-    if imported_store is not None:
-        for link in imported_store.live_links(profile, col):
+    resolved_links = links
+    if resolved_links is None and imported_store is not None:
+        resolved_links = imported_store.live_links(profile, col)
+    if resolved_links is not None:
+        for link in resolved_links:
             dids.update(safe_deck_and_child_ids(col, int(link.anki_deck_id)))
     if settings.sync_enabled:
         for deck in settings.decks:

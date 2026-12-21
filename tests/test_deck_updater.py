@@ -2283,6 +2283,116 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
             finally:
                 col2.close()
 
+    def test_imported_deck_store_caches_reads_and_invalidates_on_changes(self):
+        import json as json_mod
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(tmp)
+            link = ImportedDeckLink(
+                anki_deck_id=10,
+                jiten_deck_id=501,
+                anki_deck_name="Cached Deck",
+                imported_note_word_ids={101: (42, 0)},
+                target_notetype_id=77,
+                field_map={"Front": "Expression"},
+            )
+            store.record("Main", link)
+            store.save_update_cache("Main", 1_700_000_000.0, {501: (20, 1)})
+            store.save_study_update_cache("Main", 1_700_000_100.0, {9: 30})
+
+            # Warm cache after save: repeated reads should not re-parse JSON from disk.
+            with patch("jiten_suite.imported_decks.json.load", side_effect=AssertionError("unexpected disk parse")):
+                self.assertEqual(len(store.load("Main")), 1)
+                self.assertEqual(store.note_word_ids_map("Main"), {101: (42, 0)})
+                self.assertEqual(store.deck_field_maps("Main"), {(10, 77): {"Front": "Expression"}})
+                ts, counts = store.load_update_cache("Main")
+                self.assertEqual(ts, 1_700_000_000.0)
+                self.assertEqual(counts, {501: (20, 1)})
+                s_ts, s_counts = store.load_study_update_cache("Main")
+                self.assertEqual(s_ts, 1_700_000_100.0)
+                self.assertEqual(s_counts, {9: 30})
+
+            # Fresh store parses JSON once across multiple read calls.
+            cold_store = ImportedDeckStore(tmp)
+            real_json_load = json_mod.load
+            parse_calls = 0
+
+            def counting_load(*args, **kwargs):
+                nonlocal parse_calls
+                parse_calls += 1
+                return real_json_load(*args, **kwargs)
+
+            with patch("jiten_suite.imported_decks.json.load", side_effect=counting_load):
+                self.assertEqual(len(cold_store.load("Main")), 1)
+                self.assertEqual(cold_store.note_word_ids_map("Main"), {101: (42, 0)})
+                self.assertEqual(cold_store.deck_field_maps("Main"), {(10, 77): {"Front": "Expression"}})
+                self.assertEqual(cold_store.load_update_cache("Main")[1], {501: (20, 1)})
+            self.assertEqual(parse_calls, 1)
+
+            # External write on disk invalidates cache automatically.
+            other_store = ImportedDeckStore(tmp)
+            other_store.record(
+                "Main",
+                ImportedDeckLink(anki_deck_id=20, jiten_deck_id=502, anki_deck_name="Second Deck"),
+            )
+            self.assertEqual([item.jiten_deck_id for item in cold_store.load("Main")], [502, 501])
+
+            # External corruption invalidates cache and backs up file without caching empty list.
+            path = cold_store._path("Main")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{corrupt")
+            self.assertEqual(cold_store.load("Main"), [])
+            self.assertTrue(os.path.exists(f"{path}.corrupt"))
+
+            # Deleting the file clears the cache cleanly.
+            os.remove(path)
+            self.assertEqual(cold_store.load("Main"), [])
+
+    def test_imported_deck_store_never_caches_a_read_overlapped_by_a_save(self):
+        import json as json_mod
+        from unittest.mock import patch
+
+        def link(did: int) -> ImportedDeckLink:
+            return ImportedDeckLink(anki_deck_id=did, jiten_deck_id=did, anki_deck_name=f"Deck {did}")
+
+        def ids(store: ImportedDeckStore) -> list[int]:
+            return sorted(item.anki_deck_id for item in store.load("Main"))
+
+        real_from_dict = ImportedDeckLink.from_dict
+        real_json_load = json_mod.load
+        for stage in ("json", "links"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                ImportedDeckStore(tmp).save("Main", [link(10)])
+                store = ImportedDeckStore(tmp)
+                saved = [False]
+
+                def save_during_read():
+                    if not saved[0]:
+                        saved[0] = True
+                        store.save("Main", [link(10), link(20)])
+
+                def slow_json(handle):
+                    parsed = real_json_load(handle)
+                    save_during_read()
+                    return parsed
+
+                def slow_from_dict(data):
+                    save_during_read()
+                    return real_from_dict(data)
+
+                target = (
+                    patch("jiten_suite.imported_decks.json.load", side_effect=slow_json)
+                    if stage == "json"
+                    else patch.object(ImportedDeckLink, "from_dict", side_effect=slow_from_dict)
+                )
+                with target:
+                    store.load("Main")
+                self.assertTrue(saved[0])
+                self.assertEqual(ids(store), [10, 20])
+                store.record("Main", link(30))
+                self.assertEqual(ids(ImportedDeckStore(tmp)), [10, 20, 30])
+
 
 if __name__ == "__main__":
     unittest.main()
