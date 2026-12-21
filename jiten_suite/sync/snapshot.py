@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 
 
@@ -32,7 +33,29 @@ def changed_cards(current: dict[int, str], previous: dict[int, str]) -> list[int
 class SnapshotStore:
     def __init__(self, path: str):
         self.path = path
+        self.recovered_backup = ""  # Backup path if an unreadable state DB was replaced on startup.
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        try:
+            self._create_tables()
+        except sqlite3.OperationalError:
+            raise  # locked, disk full or no permission: the file itself may be fine
+        except sqlite3.DatabaseError as error:
+            self.recovered_backup = self._set_aside_corrupt_file()
+            print(f"Jiten Suite: sync state was unreadable ({error}). Moved it to {self.recovered_backup}")
+            self._create_tables()
+
+    def _set_aside_corrupt_file(self) -> str:
+        backup = f"{self.path}.corrupt"
+        if os.path.exists(backup):
+            backup = f"{backup}.{time.time_ns()}"
+        os.replace(self.path, backup)
+        # A leftover journal would otherwise be applied to the new file.
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.exists(self.path + suffix):
+                os.replace(self.path + suffix, backup + suffix)
+        return backup
+
+    def _create_tables(self) -> None:
         with closing(self._connect()) as db, db:
             db.execute(
                 "create table if not exists sent ("
@@ -270,6 +293,17 @@ class SnapshotStore:
             db.execute(
                 "delete from suspend_batches where profile = ? and batch_id = ?",
                 (profile, int(batch_id)),
+            )
+
+    def set_suspend_batch_cards(self, profile: str, batch_id: int, card_ids: list[int]) -> None:
+        """Replaces a batch's cards, deleting the batch when none are left."""
+        if not card_ids:
+            self.delete_suspend_batch(profile, batch_id)
+            return
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "update suspend_batches set card_ids = ? where profile = ? and batch_id = ?",
+                (json.dumps(sorted({int(c) for c in card_ids})), profile, int(batch_id)),
             )
 
     def list_tracked_suspended_cards(self, profile: str) -> set[int]:

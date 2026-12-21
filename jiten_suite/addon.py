@@ -26,7 +26,7 @@ from .covers import CoverCache, write_atomic
 from .deck_tools.controller import DeckToolsController
 from .imported_decks import ImportedDeckStore
 from .importer.controller import ImporterController
-from .settings import Settings, load_profile_settings, save_profile_settings
+from .settings import DeckSync, Settings, load_profile_settings, save_profile_settings
 from .sync.auto import AutoSync
 from .sync.backup import AutoBackup, profile_backup_dir
 from .sync.collect import prune_missing_decks
@@ -46,6 +46,7 @@ BACKUP_ROOT = os.path.join(USER_FILES_DIR, "backups")
 COVERS_DIR = os.path.join(USER_FILES_DIR, "covers")
 
 WELCOME_DELAY_MS = 400
+STATE_NOTICE_DELAY_MS = 1500
 ANKI_SYNC_TOAST_GRACE_SECONDS = 2.0
 
 _store: SnapshotStore | None = None
@@ -77,6 +78,8 @@ _deck_render_hook: Callable[..., Any] | None = None
 _sync_dirty: bool = False
 _sync_dirty_gen: int = 0
 _last_anki_sync_finished: float = 0.0
+# Sync decks removed this session because their Anki deck was deleted, with their list position.
+_pruned_sync_decks: list[tuple[int, DeckSync]] = []
 
 
 def _sync_hot_hook_flags(settings: Settings) -> None:
@@ -182,20 +185,20 @@ def _tip_after_anki_sync(text: str, period: int) -> None:
 
 def _on_anki_sync_will_start() -> None:
     if _auto is not None:
-        _auto.sync_will_start()
+        _safe(_auto.sync_will_start)()
     if _deck_tools is not None:
-        _deck_tools.on_anki_sync_will_start()
+        _safe(_deck_tools.on_anki_sync_will_start)()
 
 
 def _on_anki_sync_finished() -> None:
     global _last_anki_sync_finished
     _last_anki_sync_finished = time.monotonic()
     if _auto is not None:
-        _auto.sync_did_finish()
+        _safe(_auto.sync_did_finish)()
     if _importer is not None:
-        _importer.on_anki_sync_finished()
+        _safe(_importer.on_anki_sync_finished)()
     if _deck_tools is not None:
-        _deck_tools.on_anki_sync_finished()
+        _safe(_deck_tools.on_anki_sync_finished)()
 
 
 def _schedule(ms: int, fn: Callable[[], None]) -> None:
@@ -349,10 +352,30 @@ def _prune_missing_sync_decks(*, clear_backoff: bool = True) -> list[str]:
     if _anki_closing() or _mw.col is None:
         return []
     settings = load_settings()
+    before = list(settings.decks)
     removed = prune_missing_decks(_mw.col, settings)
     if removed:
+        kept = {deck.deck_id for deck in settings.decks}
+        _pruned_sync_decks.extend((i, deck) for i, deck in enumerate(before) if deck.deck_id not in kept)
         save_settings(settings, clear_backoff=clear_backoff)
     return removed
+
+
+def _restore_undeleted_sync_decks() -> None:
+    """Restores sync configs for decks brought back via Undo."""
+    if not _pruned_sync_decks or _mw.col is None:
+        return
+    back = [item for item in _pruned_sync_decks if _mw.col.decks.get(item[1].deck_id, default=False)]
+    if not back:
+        return
+    _pruned_sync_decks[:] = [item for item in _pruned_sync_decks if item not in back]
+    settings = load_settings()
+    configured = {deck.deck_id for deck in settings.decks}
+    missing = [item for item in back if item[1].deck_id not in configured]
+    for index, deck in sorted(missing, key=lambda item: item[0]):
+        settings.decks.insert(index, deck)
+    if missing:
+        save_settings(settings, clear_backoff=False)
 
 
 def _on_finished(result: PushResult) -> None:
@@ -755,7 +778,7 @@ def _on_reviewer_did_answer_card(_reviewer: Any, card: Any, ease: int) -> None:
     if was_cram:
         return
     if _auto_suspend_active and _deck_tools is not None:
-        _deck_tools.on_reviewer_did_answer_card(card, ease)
+        _safe(_deck_tools.on_reviewer_did_answer_card)(card, ease)
     sync_running = bool(_runner is not None and _runner.running)
     if _sync_dirty and not sync_running:
         return
@@ -892,15 +915,15 @@ def _on_state_change(new_state: str, old_state: str) -> None:
     if _anki_closing():
         return
     if _auto is not None:
-        _auto.state_did_change(new_state, old_state)
+        _safe(_auto.state_did_change)(new_state, old_state)
     if _coverage is not None:
-        _coverage.on_state_change(new_state, old_state)
+        _safe(_coverage.on_state_change)(new_state, old_state)
     if _card_info is not None:
-        _card_info.on_state_change(new_state, old_state)
+        _safe(_card_info.on_state_change)(new_state, old_state)
     if _importer is not None:
-        _importer.on_state_change(new_state, old_state)
+        _safe(_importer.on_state_change)(new_state, old_state)
     if _deck_tools is not None:
-        _deck_tools.on_state_change(new_state, old_state)
+        _safe(_deck_tools.on_state_change)(new_state, old_state)
 
 
 def _on_deck_browser_render(deck_browser: Any, content: Any) -> None:
@@ -941,28 +964,29 @@ def _on_deck_options_menu(menu: Any, deck_id: int) -> None:
 def _on_undo(out: Any) -> None:
     if _anki_closing():
         return
+    _safe(_restore_undeleted_sync_decks)()
     if _importer is not None:
-        _importer.on_undo(out)
+        _safe(_importer.on_undo)(out)
     if _deck_tools is not None:
-        _deck_tools.on_undo(out)
+        _safe(_deck_tools.on_undo)(out)
 
 
 def _on_operation_did_execute(changes: Any, handler: Any) -> None:
     if _anki_closing():
         return
     if _importer is not None:
-        _importer.on_operation_did_execute(changes)
+        _safe(_importer.on_operation_did_execute)(changes)
     if _deck_tools is not None:
-        _deck_tools.on_operation_did_execute(changes, handler)
+        _safe(_deck_tools.on_operation_did_execute)(changes, handler)
 
 
 def _on_deck_imported(link: Any) -> None:
     if _coverage is not None:
-        _coverage.on_deck_imported(link)
+        _safe(_coverage.on_deck_imported)(link)
     if _card_info is not None:
-        _card_info.invalidate_note_word_ids()
+        _safe(_card_info.invalidate_note_word_ids)()
     if _deck_tools is not None:
-        _deck_tools.invalidate_duplicate_index()
+        _safe(_deck_tools.invalidate_duplicate_index)()
 
 
 def _on_coverage_refreshed(tab: str, manual: bool) -> None:
@@ -984,6 +1008,21 @@ def _on_js_message(handled: tuple[bool, Any], message: str, context: Any) -> tup
     return handled
 
 
+def _schedule_state_recovery_notice() -> None:
+    if _store is None or not _store.recovered_backup:
+        return
+    backup = os.path.basename(_store.recovered_backup)
+    _store.recovered_backup = ""
+    _schedule(
+        STATE_NOTICE_DELAY_MS,
+        lambda: _tip(
+            f"Jiten Suite's local state file could not be read, so a fresh one was created (backup saved to {backup}). "
+            "Your settings are unchanged, though earlier sync and suspension history was reset.",
+            12000,
+        ),
+    )
+
+
 def _on_profile_open() -> None:
     global _profile_gen, _sync_dirty, _last_anki_sync_finished
     if _uninstalling:
@@ -993,29 +1032,31 @@ def _on_profile_open() -> None:
     _last_anki_sync_finished = 0.0
     _cram_answer_cids.clear()
     _problems_shown.clear()
+    _pruned_sync_decks.clear()
     _ensure_deck_render_hook_last()
     settings = load_settings()
     _sync_hot_hook_flags(settings)
     if _coverage is not None:
-        _coverage.on_profile_open()
+        _safe(_coverage.on_profile_open)()
     if settings.setup_done:
         if settings.sync_enabled:
-            _prune_missing_sync_decks()
+            _safe(_prune_missing_sync_decks)()
         if _auto is not None:
-            _auto.profile_did_open()
+            _safe(_auto.profile_did_open)()
         if _backup is not None:
             scheduled_gen = _profile_gen
             _schedule(10_000, lambda: _maybe_backup_if_idle() if scheduled_gen == _profile_gen else None)
     elif _auto is not None:
-        _auto.reset_for_profile()
+        _safe(_auto.reset_for_profile)()
     if _importer is not None:
-        _importer.on_profile_open()
+        _safe(_importer.on_profile_open)()
     if _card_info is not None:
-        _card_info.on_profile_open()
+        _safe(_card_info.on_profile_open)()
     if _deck_tools is not None:
-        _deck_tools.on_profile_open()
+        _safe(_deck_tools.on_profile_open)()
     _refresh_menu()
     _refresh_toolbar()
+    _schedule_state_recovery_notice()
 
     if not settings.setup_done:
         scheduled_gen = _profile_gen
@@ -1036,15 +1077,15 @@ def _on_profile_close() -> None:
         _card_info_active = False
         _auto_suspend_active = False
     if _auto is not None:
-        _auto.profile_will_close()
+        _safe(_auto.profile_will_close)()
     if _coverage is not None:
-        _coverage.on_profile_close()
+        _safe(_coverage.on_profile_close)()
     if _importer is not None:
-        _importer.on_profile_close()
+        _safe(_importer.on_profile_close)()
     if _card_info is not None:
-        _card_info.on_profile_close()
+        _safe(_card_info.on_profile_close)()
     if _deck_tools is not None:
-        _deck_tools.on_profile_close()
+        _safe(_deck_tools.on_profile_close)()
     _dismiss_preview()
     if _welcome_dialog is not None:
         try:

@@ -1310,6 +1310,81 @@ class SyncTests(unittest.TestCase):
             addon._last_anki_sync_finished = orig_last
             addon._profile_gen = orig_gen
 
+    def test_undoing_deck_deletion_restores_its_sync_setup(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from jiten_suite import addon
+
+        keep = int(self.col.decks.id("Undo Keep"))
+        gone = int(self.col.decks.id("Undo Gone"))
+        original = [DeckSync(deck_id=gone, deck_name="Undo Gone"), DeckSync(deck_id=keep, deck_name="Undo Keep")]
+        current = [Settings(decks=list(original))]
+
+        def save(settings, *, clear_backoff=True):
+            current[0] = settings
+
+        mw = SimpleNamespace(col=self.col, isEnabled=lambda: True)
+        with (
+            patch.object(addon, "_mw", mw),
+            patch.object(addon, "_uninstalling", False),
+            patch.object(addon, "_importer", None),
+            patch.object(addon, "_deck_tools", None),
+            patch.object(addon, "_pruned_sync_decks", []),
+            patch.object(addon, "load_settings", side_effect=lambda: Settings(decks=list(current[0].decks))),
+            patch.object(addon, "save_settings", side_effect=save),
+        ):
+            self.col.decks.remove([gone])
+            self.assertEqual(addon._prune_missing_sync_decks(), ["Undo Gone"])
+            self.assertEqual([d.deck_id for d in current[0].decks], [keep])
+            # An unrelated undo changes nothing.
+            addon._on_undo(SimpleNamespace())
+            self.assertEqual([d.deck_id for d in current[0].decks], [keep])
+
+            addon._on_undo(self.col.undo())
+            self.assertEqual(current[0].decks, original)
+            self.assertEqual(addon._pruned_sync_decks, [])
+
+            # A setup the user made in the meantime wins over the remembered one.
+            self.col.decks.remove([gone])
+            addon._prune_missing_sync_decks()
+            newer = DeckSync(deck_id=gone, deck_name="Set up again")
+            current[0] = Settings(decks=[newer])
+            addon._on_undo(self.col.undo())
+            self.assertEqual(current[0].decks, [newer])
+
+    def test_one_failing_module_does_not_stop_the_others(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from jiten_suite import addon
+
+        broken = MagicMock()
+        for name in ("on_state_change", "on_undo", "on_operation_did_execute", "on_anki_sync_finished", "on_deck_imported"):
+            getattr(broken, name).side_effect = RuntimeError("broken module")
+        tools = MagicMock()
+        mw = SimpleNamespace(col=self.col, isEnabled=lambda: True)
+        with (
+            patch.object(addon, "_mw", mw),
+            patch.object(addon, "_uninstalling", False),
+            patch.object(addon, "_auto", None),
+            patch.object(addon, "_card_info", None),
+            patch.object(addon, "_coverage", broken),
+            patch.object(addon, "_importer", broken),
+            patch.object(addon, "_deck_tools", tools),
+            patch.object(addon, "_last_anki_sync_finished", 0.0),
+            patch.object(addon.traceback, "print_exc") as logged,
+        ):
+            addon._on_state_change("review", "overview")
+            addon._on_undo(None)
+            addon._on_operation_did_execute(None, None)
+            addon._on_anki_sync_finished()
+            addon._on_deck_imported(None)
+        self.assertEqual(logged.call_count, 6)
+        tools.on_state_change.assert_called_once()
+        tools.on_undo.assert_called_once()
+        tools.on_operation_did_execute.assert_called_once()
+        tools.on_anki_sync_finished.assert_called_once()
+        tools.invalidate_duplicate_index.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

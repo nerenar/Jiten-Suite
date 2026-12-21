@@ -325,6 +325,38 @@ class SuspendCollectionTests(unittest.TestCase):
         self.assertEqual(self.col.get_card(cid_prod).queue, -1)
         self.assertNotIn(SUSPEND_TAG, self.col.get_note(int(note.id)).tags)
 
+    def test_unsuspend_all_keeps_undo_history_for_hand_untagged_cards(self):
+        from jiten_suite.deck_tools.suspend import SuspendMatch, SuspendPlan
+
+        model = self.col.models.by_name("Basic")
+        cards: list[tuple[int, int]] = []
+        for i in range(3):
+            note = self.col.new_note(model)
+            note["Front"] = f"語{i}"
+            self.col.add_note(note, self.did)
+            cards.append((int(note.id), int(note.cards()[0].id)))
+        for group in (cards[:2], cards[2:]):
+            matches = [
+                SuspendMatch(card_id=cid, note_id=nid, word="語", reading="", category="mastered", word_id=1, reading_index=0)
+                for nid, cid in group
+            ]
+            plan = SuspendPlan(
+                deck_id=self.did, deck_name="Japanese", total_new_cards=len(group), japanese_new_cards=len(group),
+                unresolved_cards=0, matches=matches, counts_by_category={"mastered": len(group)},
+            )
+            apply_suspend_plan(self.col, self.store, "User 1", plan, add_tag=True)
+
+        # The user removes the tag from one card. Unsuspend all skips it but must still be able to undo it.
+        untagged_nid, untagged_cid = cards[0]
+        self.col.tags.bulk_remove([untagged_nid], SUSPEND_TAG)
+        self.assertEqual(unsuspend_all_tagged(self.col, self.store, "User 1").unsuspended_count, 2)
+        self.assertEqual(self.col.get_card(untagged_cid).queue, -1)
+        batches = self.store.list_suspend_batches("User 1")
+        self.assertEqual([b["card_ids"] for b in batches], [[untagged_cid]])
+        revert_suspend_batch(self.col, self.store, "User 1", batches[0]["batch_id"])
+        self.assertEqual(self.col.get_card(untagged_cid).queue, 0)
+        self.assertEqual(self.store.list_suspend_batches("User 1"), [])
+
     def test_reposition_new_cards_by_frequency(self):
         csv_bytes = (
             "Word,Form,Rank\n"

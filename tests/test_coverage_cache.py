@@ -309,7 +309,7 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
         self.assertEqual(cache.get("list:ongoing:acc:{}", now=11.0), (False, None))
         self.assertEqual(cache.get("study_count:5:key", now=11.0), (False, None))
 
-    def test_imported_deck_store_tracks_live_decks_and_prunes_deleted(self) -> None:
+    def test_imported_deck_store_hides_deleted_decks_until_pruned(self) -> None:
         from types import SimpleNamespace
         from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
 
@@ -328,8 +328,15 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
             self.assertEqual(len(live), 1)
             self.assertEqual(live[0].anki_deck_id, 10)
             self.assertEqual(live[0].anki_deck_name, "Jiten::Deck A")
-            # Pruned deck stays gone on reload.
-            self.assertEqual([item.anki_deck_id for item in store.load("User 1")], [10])
+            # The deleted deck's link is only hidden, so undoing the deletion brings it back.
+            saved = {item.anki_deck_id: item.anki_deck_name for item in ImportedDeckStore(tmp).load("User 1")}
+            self.assertEqual(saved, {10: "Jiten::Deck A", 20: "Deck B"})
+
+            # Opening the profile removes it for good.
+            self.assertEqual(store.prune_missing("User 1", None), 0)
+            self.assertEqual(store.prune_missing("User 1", fake_col), 1)
+            self.assertEqual(store.prune_missing("User 1", fake_col), 0)
+            self.assertEqual([item.anki_deck_id for item in ImportedDeckStore(tmp).load("User 1")], [10])
 
     def test_in_anki_tab_resolution_subdeck_merge_and_sorting(self) -> None:
         from jiten_suite.coverage.controller import (

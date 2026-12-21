@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -381,6 +382,17 @@ class ImportedDeckLink:
         )
 
 
+def _locked(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Runs a read-then-save method as one step, since imports can save from a background thread."""
+
+    @functools.wraps(method)
+    def run(self: "ImportedDeckStore", *args: Any, **kwargs: Any) -> Any:
+        with self._save_lock:
+            return method(self, *args, **kwargs)
+
+    return run
+
+
 class ImportedDeckStore:
     """Persists imported Jiten deck links per Anki profile inside user_files/."""
 
@@ -393,6 +405,7 @@ class ImportedDeckStore:
         self.root_dir = root_dir
         self._on_corrupt_backup = on_corrupt_backup
         self._backed_up_corrupt: set[str] = set()
+        self._save_lock = threading.RLock()
         self._cache_lock = threading.Lock()
         self._raw_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         self._links_cache: dict[str, tuple[tuple[int, int, int], tuple[ImportedDeckLink, ...]]] = {}
@@ -524,6 +537,7 @@ class ImportedDeckStore:
                 self._links_cache[path] = (stat_key, tuple(links))
         return links
 
+    @_locked
     def save(self, profile_name: str, links: list[ImportedDeckLink]) -> None:
         existing, corrupt = self._read_raw_checked(profile_name)
         path = self._path(profile_name)
@@ -572,6 +586,7 @@ class ImportedDeckStore:
                     counts[did] = (u, c)
         return ts, counts
 
+    @_locked
     def save_update_cache(
         self,
         profile_name: str,
@@ -616,6 +631,7 @@ class ImportedDeckStore:
                     counts[sid] = _nonneg_int(v)
         return ts, counts
 
+    @_locked
     def save_study_update_cache(
         self,
         profile_name: str,
@@ -664,6 +680,7 @@ class ImportedDeckStore:
             return existing_item.jiten_deck_id == target.jiten_deck_id
         return False
 
+    @_locked
     def record(self, profile_name: str, link: ImportedDeckLink) -> list[ImportedDeckLink]:
         existing = self.load(profile_name)
         kept = [item for item in existing if not self._matches_link(item, link)]
@@ -671,6 +688,7 @@ class ImportedDeckStore:
         self.save(profile_name, updated)
         return updated
 
+    @_locked
     def update_link(self, profile_name: str, updated_link: ImportedDeckLink) -> list[ImportedDeckLink]:
         existing = self.load(profile_name)
         out: list[ImportedDeckLink] = []
@@ -687,6 +705,7 @@ class ImportedDeckStore:
         self.save(profile_name, out)
         return out
 
+    @_locked
     def remove_for_jiten_deck(self, profile_name: str, jiten_deck_id: int) -> bool:
         existing = self.load(profile_name)
         target = int(jiten_deck_id)
@@ -696,6 +715,7 @@ class ImportedDeckStore:
         self.save(profile_name, kept)
         return True
 
+    @_locked
     def remove_for_anki_deck(self, profile_name: str, anki_deck_id: int) -> bool:
         existing = self.load(profile_name)
         target = int(anki_deck_id)
@@ -730,27 +750,46 @@ class ImportedDeckStore:
         return None
 
     def live_links(self, profile_name: str, col: Any) -> list[ImportedDeckLink]:
+        """Links whose Anki deck exists. Others are hidden, not deleted, so undoing a deck deletion restores them."""
         links = self.load(profile_name)
         if not links or col is None:
             return links
         live: list[ImportedDeckLink] = []
-        changed = False
+        renamed: dict[int, str] = {}
         for link in links:
             deck = col.decks.get(link.anki_deck_id, default=False)
             if not deck:
-                changed = True
                 continue
             live_name = deck.get("name") if isinstance(deck, dict) else ""
             if live_name and live_name != link.anki_deck_name:
                 link = replace(link, anki_deck_name=str(live_name))
-                changed = True
+                renamed[link.anki_deck_id] = link.anki_deck_name
             live.append(link)
-        if changed:
-            try:
-                self.save(profile_name, live)
-            except OSError:
-                pass
+        if renamed:
+            self._save_deck_names(profile_name, renamed)
         return live
+
+    @_locked
+    def _save_deck_names(self, profile_name: str, names: dict[int, str]) -> None:
+        links = [
+            replace(link, anki_deck_name=names.get(link.anki_deck_id, link.anki_deck_name))
+            for link in self.load(profile_name)
+        ]
+        try:
+            self.save(profile_name, links)
+        except OSError:
+            pass
+
+    @_locked
+    def prune_missing(self, profile_name: str, col: Any) -> int:
+        """Drops links to deleted decks. Only call on profile open, when a deletion can't be undone anymore."""
+        if col is None:
+            return 0
+        links = self.load(profile_name)
+        kept = [link for link in links if col.decks.get(link.anki_deck_id, default=False)]
+        if len(kept) < len(links):
+            self.save(profile_name, kept)
+        return len(links) - len(kept)
 
     @staticmethod
     def deck_field_maps_from_links(
@@ -775,5 +814,4 @@ class ImportedDeckStore:
         return out
 
     def deck_field_maps(self, profile_name: str, col: Any = None) -> dict[tuple[int, int], dict[str, str]]:
-        """Returns {(anki_deck_id, target_notetype_id): field_map} for linked custom-notetype decks (including subdecks)."""
         return self.deck_field_maps_from_links(self.load(profile_name), col)

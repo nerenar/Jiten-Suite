@@ -624,9 +624,9 @@ class ImporterController:
                             collides_other_link = existing_at_anki.is_study_deck or existing_at_anki.jiten_deck_id != int(deck_id)
                     if not collides_other_link:
                         if should_record_study:
-                            prior = self.imported_store.find_by_study_deck(profile, int(study_deck_id or 0))
+                            prior = self.imported_store.find_by_study_deck(profile, int(study_deck_id or 0), self.mw.col)
                         else:
-                            prior = self.imported_store.find_by_jiten_deck(profile, int(deck_id))
+                            prior = self.imported_store.find_by_jiten_deck(profile, int(deck_id), self.mw.col)
                         prior_for_deck = prior if (prior and prior.anki_deck_id == result.primary_deck_id) else None
                         tracking = merge_imported_note_tracking(
                             prior_for_deck,
@@ -1070,6 +1070,11 @@ class ImporterController:
 
     def on_profile_open(self) -> None:
         self._reset_state()
+        if self.imported_store is not None and self.get_profile_name is not None:
+            try:
+                self.imported_store.prune_missing(self.get_profile_name(), getattr(self.mw, "col", None))
+            except OSError as error:
+                print(f"Jiten Suite: could not remove links to deleted decks: {error}")
         self._updater.schedule_startup_checks()
 
     def on_profile_close(self) -> None:

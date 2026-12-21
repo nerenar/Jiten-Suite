@@ -632,8 +632,19 @@ def unsuspend_all_tagged(col: Any, store: SnapshotStore, profile: str) -> Revert
             if undo_pos is not None and hasattr(col, "merge_undo_entries"):
                 col.merge_undo_entries(undo_pos)
 
+    # Cards whose tag was removed by hand stay suspended, so keep their batches undoable.
     for b in store.list_suspend_batches(profile, limit=200):
-        store.delete_suspend_batch(profile, int(b["batch_id"]))
+        still_suspended: list[int] = []
+        for chunk in iter_chunks(b["card_ids"]):
+            placeholders = ",".join("?" for _ in chunk)
+            still_suspended.extend(
+                int(cid)
+                for cid in col.db.list(
+                    f"select id from cards where id in ({placeholders}) and queue = -1 and type = 0",
+                    *chunk,
+                )
+            )
+        store.set_suspend_batch_cards(profile, int(b["batch_id"]), still_suspended)
     store.clear_tracked_suspended_cards(profile)
 
     return RevertResult(
