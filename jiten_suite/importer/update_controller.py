@@ -17,6 +17,7 @@ from .updater import (
     DeckUpdatePlan,
     DeckUpdateResult,
     apply_deck_update,
+    apply_deck_updates,
     merge_link_after_update,
     plan_deck_update,
     read_apkg_notes,
@@ -1128,6 +1129,7 @@ class DeckUpdateController:
                         jiten_unique_word_count=latest_counts["unique"],
                         jiten_word_count=latest_counts["words"],
                         jiten_children_count=latest_counts["children"],
+                        download_payload=payload,
                     )
 
                 def plan_ok(plan: DeckUpdatePlan) -> None:
@@ -1408,25 +1410,7 @@ class DeckUpdateController:
             ) -> tuple[list[tuple[ImportedDeckLink, DeckUpdatePlan, DeckUpdateResult]], list[tuple[str, Exception]]]:
                 if op_col is None:
                     raise RuntimeError("Collection closed")
-                deck_word = "deck" if len(selected) == 1 else "decks"
-                undo_pos = (
-                    op_col.add_custom_undo_entry(f"Jiten: Update {len(selected)} {deck_word}")
-                    if hasattr(op_col, "add_custom_undo_entry")
-                    else None
-                )
-                applied: list[tuple[ImportedDeckLink, DeckUpdatePlan, DeckUpdateResult]] = []
-                errors: list[tuple[str, Exception]] = []
-                try:
-                    for link, plan in selected:
-                        try:
-                            res = apply_deck_update(op_col, plan, remove_unstudied=remove_unstudied)
-                            applied.append((link, plan, res))
-                        except Exception as err:
-                            errors.append((plan.anki_deck_name or link.anki_deck_name or "deck", err))
-                finally:
-                    if undo_pos is not None and hasattr(op_col, "merge_undo_entries"):
-                        op_col.merge_undo_entries(undo_pos)
-                return applied, errors
+                return apply_deck_updates(op_col, selected, remove_unstudied=remove_unstudied)
 
             def apply_ok(
                 outcome: tuple[

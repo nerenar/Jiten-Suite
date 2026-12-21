@@ -9,14 +9,18 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
-from jiten_suite.client import MediaDeck
+from jiten_suite.client import ORDER_RANDOM, MediaDeck
 from jiten_suite.coverage.cache import ProfileCache
 from jiten_suite.coverage.render import render_widget
 from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
 from jiten_suite.importer.updater import (
+    PROTECTED_UPCOMING_CARDS,
+    IncomingNote,
     DeckUpdateResult,
     apply_deck_update,
+    apply_deck_updates,
     describe_download_payload,
     make_id_key,
     make_text_key,
@@ -2392,6 +2396,320 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 self.assertEqual(ids(store), [10, 20])
                 store.record("Main", link(30))
                 self.assertEqual(ids(ImportedDeckStore(tmp)), [10, 20, 30])
+
+
+@unittest.skipIf(Collection is None, "anki not installed")
+class JitenOrderUpdateTests(unittest.TestCase):
+    """Deck updates keep untouched New cards in Jiten's order."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.col = Collection(os.path.join(self._tmp.name, "order.anki2"))
+        self.did = int(self.col.decks.id("Show"))
+        self.nids: dict[str, int] = {}
+        # These decks are tiny, so protection is off except where it's being tested.
+        self._protect(0)
+
+    def tearDown(self) -> None:
+        self.col.close()
+        self._tmp.cleanup()
+
+    def _protect(self, count: int) -> None:
+        patcher = patch("jiten_suite.importer.updater.PROTECTED_UPCOMING_CARDS", count)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _add(self, words: str, did: int | None = None, model: str = "Basic") -> None:
+        for word in words:
+            note = self.col.new_note(self.col.models.by_name(model))
+            note["Front"], note["Back"] = word, "x"
+            self.col.add_note(note, did or self.did)
+            self.nids[word] = int(note.id)
+
+    def _link(self, words: str, **kwargs) -> ImportedDeckLink:
+        nids = [self.nids[w] for w in words]
+        return ImportedDeckLink(
+            anki_deck_id=self.did, jiten_deck_id=1, anki_deck_name="Show",
+            imported_note_ids=nids, expected_new_order=nids, **kwargs,
+        )
+
+    def _update(self, link: ImportedDeckLink, words: str, **kwargs) -> ImportedDeckLink:
+        incoming = [
+            IncomingNote("Basic", ["Front", "Back"], {"Front": w, "Back": "x"}, [], w, "", text_key=f"txt:{w}\x1f")
+            for w in words
+        ]
+        plan = plan_deck_update(self.col, link, incoming, **kwargs)
+        result = apply_deck_update(self.col, plan, remove_unstudied=False)
+        for word, nid in zip((n.word for n in plan.to_add), result.added_note_ids):
+            self.nids[word] = nid
+        return merge_link_after_update(
+            link, result, unique_word_count=len(words), children_deck_count=0, imported_at="2026-12-21T00:00:00Z"
+        )
+
+    def _order(self, did: int | None = None) -> str:
+        return "".join(
+            self.col.db.list(
+                "select n.sfld from cards c join notes n on n.id = c.nid where c.did = ? and c.type = 0"
+                " group by n.id order by min(c.due), min(c.id)",
+                did or self.did,
+            )
+        )
+
+    def _card(self, word: str):
+        return self.col.get_note(self.nids[word]).cards()[0]
+
+    def _positions(self, words: str) -> list[int]:
+        return [self._card(w).due for w in words]
+
+    def _saved(self, link: ImportedDeckLink) -> str:
+        words = {nid: word for word, nid in self.nids.items()}
+        return "".join(words[nid] for nid in link.expected_new_order)
+
+    def test_added_words_take_their_place_in_jitens_order(self) -> None:
+        other = int(self.col.decks.id("Other"))
+        self._add("猫鳥山")
+        self._add("自")  # the user's own card, in the same deck
+        self._add("他", other)
+        self.col.sched.suspend_cards([self._card("鳥").id])
+        link = self._link("猫鳥山")
+        untouched = self._positions("自他")
+
+        updated = self._update(link, "猫犬鳥山川")
+        self.assertEqual(self._order().replace("自", ""), "猫犬鳥山川")
+        self.assertEqual(self._positions("自他"), untouched)
+        self.assertEqual(self._card("鳥").queue, -1)
+        self.assertEqual(self._saved(updated), "猫犬鳥山川")
+
+        # The saved order still matches, so the next update can place words too.
+        again = self._update(updated, "空猫犬鳥山川")
+        self.assertEqual(self._saved(again), "空猫犬鳥山川")
+        self.assertEqual(self._positions("自他"), untouched)
+
+        # Each update is one undo step, including the moves.
+        self.assertEqual(self.col.undo().operation, "Jiten: Update deck")
+        self.assertEqual(self._order().replace("自", ""), "猫犬鳥山川")
+        self.col.undo()
+        self.assertEqual(self._order(), "猫鳥山自")
+        self.assertEqual(self._card("鳥").queue, -1)
+
+    def test_changed_jiten_order_resorts_and_unlisted_notes_follow_their_neighbour(self) -> None:
+        self._add("猫犬鳥山")
+        updated = self._update(self._link("猫犬鳥山"), "山川猫鳥")
+        # 犬 is no longer listed, so it stays right after 猫.
+        self.assertEqual(self._order(), "山川猫犬鳥")
+        self.assertEqual(self._saved(updated), "山川猫犬鳥")
+
+    def test_update_without_new_words_moves_nothing(self) -> None:
+        self._add("猫犬鳥")
+        self._update(self._link("猫犬鳥"), "鳥犬猫")
+        self.assertEqual(self._order(), "猫犬鳥")
+
+    def test_studied_and_flagged_cards_stay_put_without_blocking_the_rest(self) -> None:
+        self._add("猫犬鳥山川")
+        link = self._link("猫犬鳥山川")
+        self.col.set_user_flag_for_cards(1, [self._card("犬").id])
+        reviewed = self._card("猫")
+        reviewed.start_timer()
+        self.col.sched.answerCard(reviewed, 3)
+        forgotten = self._card("鳥")
+        forgotten.start_timer()
+        self.col.sched.answerCard(forgotten, 3)
+        # Forget moves the card to the end, which must not look like a manual reorder.
+        self.col.sched.schedule_cards_as_new([forgotten.id])
+        before = [self._card(w).due for w in "猫犬鳥"]
+
+        updated = self._update(link, "花山川猫犬鳥")
+        self.assertEqual([self._card(w).due for w in "猫犬鳥"], before)
+        order = self._order()
+        self.assertEqual([w for w in order if w in "花山川"], list("花山川"))
+        self.assertEqual(self._saved(updated), order)
+
+    def test_order_is_left_alone_when_it_isnt_jitens(self) -> None:
+        def manual() -> None:
+            self.col.sched.reposition_new_cards(
+                [self._card("鳥").id], starting_from=0, step_size=1, randomize=False, shift_existing=False
+            )
+
+        def random_preset() -> None:
+            conf = self.col.decks.config_dict_for_deck_id(self.did)
+            conf["new"]["order"] = 0
+            self.col.decks.update_config(conf)
+
+        cases = {
+            "manual": (manual, {}, {}),
+            "random preset": (random_preset, {}, {}),
+            "saved random download": (None, {"download_payload": {"order": ORDER_RANDOM}}, {}),
+            "random download this time": (None, {}, {"download_payload": {"order": ORDER_RANDOM}}),
+        }
+        for name, (prepare, link_args, update_args) in cases.items():
+            with self.subTest(name):
+                self.did = int(self.col.decks.id(name))
+                self._add("猫犬鳥")
+                link = self._link("猫犬鳥", **link_args)
+                if prepare is not None:
+                    prepare()
+                before = self._positions("猫犬鳥")
+                updated = self._update(link, "川猫犬鳥", **update_args)
+                self.assertEqual(self._positions("猫犬鳥"), before)
+                if name == "manual":
+                    self.assertEqual(self._order(), "鳥猫犬川")
+                    self.assertEqual(self._saved(updated), "猫犬鳥")
+
+    def test_nothing_moves_unless_anki_shows_lowest_positions_first(self) -> None:
+        # Other gather orders can show cards beyond the protected ones first. Anki uses the preset of the
+        # deck being studied, which may be a parent of the linked one.
+        def preset(did: int, gather: int) -> None:
+            conf = self.col.decks.add_config(f"gather {did} {gather}")
+            conf["newGatherPriority"] = gather
+            self.col.decks.update_config(conf)
+            deck = self.col.decks.get(did)
+            deck["conf"] = conf["id"]
+            self.col.decks.save(deck)
+
+        for gather, sorts in ((0, True), (1, True), (2, False), (3, False), (4, False), (5, False)):
+            for name in ("own", "parent"):
+                with self.subTest(gather=gather, preset=name):
+                    parent = int(self.col.decks.id(f"Parent {name} {gather}"))
+                    self.did = int(self.col.decks.id(f"Parent {name} {gather}::Show"))
+                    preset(self.did if name == "own" else parent, gather)
+                    self._add("猫犬鳥")
+                    before = self._positions("猫犬鳥")
+                    self._update(self._link("猫犬鳥"), "花猫犬鳥")
+                    self.assertEqual(self._order(), "花猫犬鳥" if sorts else "猫犬鳥花")
+                    self.assertEqual(self._positions("猫犬鳥") == before, not sorts)
+
+    def test_added_words_never_land_before_the_protected_cards(self) -> None:
+        # Reordering a deck to start at a high position leaves room before it, where Anki puts new cards.
+        self._protect(2)
+        self._add("猫犬鳥")
+        self.col.sched.reposition_new_cards(
+            [self._card(w).id for w in "猫犬鳥"], starting_from=100, step_size=1, randomize=False, shift_existing=False
+        )
+        updated = self._update(self._link("猫犬鳥"), "花猫犬鳥")
+        self.assertEqual(self._order(), "猫犬花鳥")
+        self.assertEqual(self._positions("猫犬"), [100, 101])
+        self.assertEqual(self._saved(updated), "猫犬花鳥")
+
+    def test_deck_without_a_saved_order_adds_to_the_end(self) -> None:
+        self._add("猫犬")
+        updated = self._update(ImportedDeckLink(anki_deck_id=self.did, jiten_deck_id=1), "川猫犬")
+        self.assertEqual(self._order(), "猫犬川")
+        self.assertEqual(updated.expected_new_order, [])
+
+    def test_sibling_cards_move_together_unless_the_user_split_them(self) -> None:
+        self._add("猫犬", model="Basic (and reversed card)")
+        link = self._link("猫犬")
+        self._update(link, "犬川猫")
+        self.assertEqual(self._order(), "犬川猫")
+        for word in "猫犬":
+            self.assertEqual(len({c.due for c in self.col.get_note(self.nids[word]).cards()}), 1)
+
+        self.did = int(self.col.decks.id("Split"))
+        self._add("猫犬", model="Basic (and reversed card)")
+        link = self._link("猫犬")
+        reverse = [self.col.get_note(self.nids[w]).cards()[1].id for w in "猫犬"]
+        self.col.sched.reposition_new_cards(
+            reverse, starting_from=500, step_size=1, randomize=False, shift_existing=False
+        )
+        before = [c.due for w in "猫犬" for c in self.col.get_note(self.nids[w]).cards()]
+        self._update(link, "犬川猫")
+        self.assertEqual([c.due for w in "猫犬" for c in self.col.get_note(self.nids[w]).cards()], before)
+
+    def test_next_new_cards_never_move(self) -> None:
+        self.assertEqual(PROTECTED_UPCOMING_CARDS, 50)
+        self._protect(3)
+        self._add("猫犬鳥山川空")
+        self.col.sched.suspend_cards([self._card("犬").id])  # suspended, so 山 is the third upcoming card
+        front = self._positions("猫犬鳥山")
+        updated = self._update(self._link("猫犬鳥山川空"), "花空川山鳥犬猫")
+        self.assertEqual(self._positions("猫犬鳥山"), front)
+        self.assertEqual(self._order(), "猫犬鳥山花空川")
+        self.assertEqual(self._saved(updated), "猫犬鳥山花空川")
+
+    def test_jiten_exports_with_tied_positions(self) -> None:
+        # Jiten exports every card at position 0, so Anki shows them in card ID order.
+        self._protect(2)
+        self._add("猫犬鳥山川")
+        cards = [self._card(w) for w in "猫犬鳥山川"]
+        for card in cards:
+            card.due = 0
+        self.col.update_cards(cards)
+        self.col.set_config("nextPos", 1)
+
+        updated = self._update(self._link("猫犬鳥山川"), "花猫犬空鳥山川")
+        self.assertEqual(self._positions("猫犬"), [0, 0])
+        self.assertEqual(self._order(), "猫犬花空鳥山川")
+        self.assertEqual(self._saved(updated), "猫犬花空鳥山川")
+        moved = self._positions("花空鳥山川")
+        self.assertEqual(len(set(moved)), 5)
+
+        # A card added later still goes to the end.
+        self._add("自")
+        self.assertEqual(self._order(), "猫犬花空鳥山川自")
+        self.col.undo()
+
+        # The next update can place words too, and Undo restores the tied positions.
+        again = self._update(updated, "花猫犬空鳥雨山川")
+        self.assertEqual(self._saved(again), "猫犬花空鳥雨山川")
+        self.col.undo()
+        self.assertEqual(self._positions("花空鳥山川"), moved)
+        self.col.undo()
+        self.assertEqual(self._positions("猫犬鳥山川"), [0] * 5)
+        self.assertEqual(self.col.get_config("nextPos"), 1)
+
+    def test_cards_in_subdecks_never_move(self) -> None:
+        # A subdeck has its own queue, so its first card can be up next despite a high position.
+        self._protect(1)
+        self._add("猫犬鳥山")
+        subdeck = int(self.col.decks.id("Show::Sub"))
+        self.col.set_deck([self._card("鳥").id, self._card("山").id], subdeck)
+        before = self._positions("鳥山")
+        self._update(self._link("猫犬鳥山"), "猫花山鳥犬")
+        self.assertEqual(self._positions("鳥山"), before)
+        self.assertEqual(self._order(), "猫花犬")
+
+    def test_buried_cards_dont_use_up_the_protection(self) -> None:
+        self._protect(2)
+        self._add("猫犬鳥山川")
+        self.col.sched.bury_cards([self._card("猫").id, self._card("犬").id])
+        before = self._positions("猫犬鳥山")
+        self._update(self._link("猫犬鳥山川"), "花川山鳥犬猫")
+        self.assertEqual(self._positions("猫犬鳥山"), before)
+        self.assertEqual(self._order(), "猫犬鳥山花川")
+
+    def test_fewer_new_cards_than_the_limit_only_sorts_added_words(self) -> None:
+        self._protect(50)
+        self._add("猫犬鳥")
+        self._update(self._link("猫犬鳥"), "花猫山犬鳥")
+        self.assertEqual(self._order(), "猫犬鳥花山")
+
+    def test_updating_many_decks_is_one_undo_step(self) -> None:
+        selected = []
+        for i in range(40):
+            self.did = int(self.col.decks.id(f"Deck {i}"))
+            self._add("猫犬")
+            link = self._link("猫犬")
+            incoming = [
+                IncomingNote("Basic", ["Front", "Back"], {"Front": w, "Back": "x"}, [], w, "", text_key=f"txt:{w}\x1f")
+                for w in "猫山犬"
+            ]
+            selected.append((link, plan_deck_update(self.col, link, incoming)))
+        selected[5][1].target_notetype_id = None  # one failing deck doesn't stop the rest
+
+        notes_before = self.col.note_count()
+        applied, errors = apply_deck_updates(self.col, selected)
+        self.assertEqual((len(applied), len(errors)), (39, 1))
+        self.assertEqual(self.col.note_count(), notes_before + 39)
+        self.assertEqual(self.col.undo().operation, "Jiten: Update 40 decks")
+        self.assertEqual(self.col.note_count(), notes_before)
+
+    def test_failed_move_still_finishes_the_update(self) -> None:
+        self._add("猫犬")
+        with patch("jiten_suite.importer.updater._jiten_note_order", side_effect=RuntimeError("boom")):
+            updated = self._update(self._link("猫犬"), "川猫犬")
+        self.assertEqual(self._order(), "猫犬川")
+        self.assertEqual(self._saved(updated), "猫犬川")
+        self.assertIn(self.nids["川"], updated.imported_note_ids)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from ..client import (
     DOWNLOAD_TYPE_TOP_CHRONOLOGICAL,
     DOWNLOAD_TYPE_TOP_DECK_FREQ,
     DOWNLOAD_TYPE_TOP_GLOBAL_FREQ,
+    ORDER_RANDOM,
 )
 from ..imported_decks import ImportedDeckLink, merge_imported_note_tracking
 from ..settings import NoteTypeMapping, Settings, normalize_parent_deck
@@ -53,6 +54,11 @@ _USER_ENRICHED_FIELDS = frozenset(
         "selectiontext",
     }
 )
+
+
+# Updates never move the next new cards in a deck. One may already be studied on another device, and
+# moving it before that review syncs would reset it to New.
+PROTECTED_UPCOMING_CARDS = 50
 
 
 def _is_kana_only(text: str) -> bool:
@@ -204,6 +210,9 @@ class DeckUpdatePlan:
     incoming_total: int = 0
     deck_total_notes: int = 0
     expected_new_order: list[int] = field(default_factory=list)
+    use_jiten_order: bool = False
+    add_ranks: list[int] = field(default_factory=list)  # place in Jiten's list for each to_add note
+    existing_ranks: dict[int, int] = field(default_factory=dict)  # the same for notes already in the deck
 
     @property
     def has_changes(self) -> bool:
@@ -220,6 +229,7 @@ class DeckUpdateResult:
     removed_word_keys: list[str] = field(default_factory=list)
     skipped_remove_count: int = 0
     actual_new_order: list[int] | None = None
+    follows_jiten_order: bool = False
 
     def summary(self, deck_name: str = "") -> str:
         parts: list[str] = []
@@ -450,7 +460,13 @@ def _pick_target_notetype_id(
     return best_mid
 
 
-def _untouched_note_ids(col: Any, note_ids: list[int], allowed_deck_ids: set[int]) -> set[int]:
+def _untouched_note_ids(
+    col: Any,
+    note_ids: list[int],
+    allowed_deck_ids: set[int],
+    *,
+    allow_suspended: bool = False,
+) -> set[int]:
     """Every sibling must be New in this deck, including after a review count reset."""
     seen: set[int] = set()
     protected: set[int] = set()
@@ -463,9 +479,128 @@ def _untouched_note_ids(col: Any, note_ids: list[int], allowed_deck_ids: set[int
             *chunk,
         ):
             seen.add(nid)
-            if did not in allowed_deck_ids or ctype or queue or reps or flags or history:
+            inactive = queue != 0 and not (allow_suspended and queue < 0)
+            if did not in allowed_deck_ids or ctype or inactive or reps or flags or history:
                 protected.add(nid)
     return seen - protected
+
+
+def _uses_random_new_order(col: Any, deck_id: int) -> bool:
+    """True if the deck's preset inserts new cards in random order."""
+    conf = col.decks.config_dict_for_deck_id(int(deck_id))
+    return int((conf.get("new") or {}).get("order", 1)) == 0
+
+
+def _shows_lowest_positions_first(col: Any, deck_id: int) -> bool:
+    """True if this deck and its parents gather new cards by "Deck" or "Ascending position".
+
+    Any other order can show cards beyond the protected ones first. Parents count because Anki uses the
+    preset of the deck being studied.
+    """
+    deck_ids = [int(deck_id)] + [int(parent["id"]) for parent in col.decks.parents(int(deck_id))]
+    return all(
+        int(col.decks.config_dict_for_deck_id(did).get("newGatherPriority", 0)) in (0, 1)
+        for did in deck_ids
+    )
+
+
+def _last_protected_card(col: Any, deck_id: int, added_note_ids: list[int]) -> tuple[int, int] | None:
+    """(position, card ID) of the last upcoming card that must stay put. Skips suspended and buried cards."""
+    added = set(added_note_ids)
+    upcoming = [
+        (due, cid)
+        for nid, due, cid in col.db.all(
+            "select nid, due, id from cards where did = ? and type = 0 and queue = 0 order by due, id limit ?",
+            int(deck_id),
+            PROTECTED_UPCOMING_CARDS + len(added),
+        )
+        if nid not in added
+    ][:PROTECTED_UPCOMING_CARDS]
+    return upcoming[-1] if upcoming else None
+
+
+def _jiten_note_order(current: list[int], ranks: dict[int, int], added: list[int]) -> list[int]:
+    """Sorts notes by Jiten's list. A note Jiten no longer lists stays behind the note it follows now."""
+    followers: dict[int | None, list[int]] = {}
+    anchor: int | None = None
+    listed: list[int] = []
+    for nid in current:
+        if nid in ranks:
+            anchor = nid
+            listed.append(nid)
+        else:
+            followers.setdefault(anchor, []).append(nid)
+    ordered = list(followers.get(None, []))
+    for nid in sorted(listed + added, key=lambda n: ranks[n]):
+        ordered.append(nid)
+        ordered.extend(followers.get(nid, []))
+    return ordered
+
+
+def _apply_jiten_order(col: Any, plan: DeckUpdatePlan, added_note_ids: list[int]) -> bool:
+    """Moves the deck's untouched New cards into Jiten's order. Returns False if the order was left alone."""
+    if not plan.use_jiten_order or not added_note_ids or len(plan.add_ranks) != len(added_note_ids):
+        return False
+    if _uses_random_new_order(col, plan.anki_deck_id):
+        return False
+    if not _shows_lowest_positions_first(col, plan.anki_deck_id):
+        return False
+    # Cards in subdecks stay put: each subdeck has its own upcoming cards, and the user chose to move them there.
+    movable = _untouched_note_ids(
+        col, plan.expected_new_order + added_note_ids, {int(plan.anki_deck_id)}, allow_suspended=True
+    )
+    added = [nid for nid in added_note_ids if nid in movable]
+    if not added:
+        return False
+    tracked = movable.difference(added)
+    current = query_new_card_note_order(col, plan.anki_deck_id, list(tracked))
+    if current != [nid for nid in plan.expected_new_order if nid in tracked]:
+        return False  # The user reordered these cards.
+
+    card_ids: dict[int, list[int]] = {}
+    position: dict[int, int] = {}
+    for chunk in iter_chunks(sorted(movable)):
+        placeholders = ",".join("?" for _ in chunk)
+        for cid, nid, due in col.db.all(
+            f"select id, nid, due from cards where nid in ({placeholders}) order by id",
+            *chunk,
+        ):
+            if position.setdefault(nid, due) != due:
+                return False  # The user moved one card of a note away from its siblings.
+            card_ids.setdefault(nid, []).append(cid)
+
+    last_position = -1
+    protected = _last_protected_card(col, plan.anki_deck_id, added_note_ids)
+    if protected is not None:
+        last_position = protected[0]
+        for nid in tracked:
+            if (position[nid], card_ids[nid][0]) <= protected:
+                del position[nid]
+        current = [nid for nid in current if nid in position]
+
+    ranks = {**plan.existing_ranks, **dict(zip(added_note_ids, plan.add_ranks))}
+    ordered = _jiten_note_order(current, ranks, added)
+    in_place = sorted((position[nid], card_ids[nid][0], nid) for nid in ordered)
+    if ordered == [nid for _due, _cid, nid in in_place] and (protected is None or in_place[0][:2] > protected):
+        return True
+
+    # Reuse the positions these notes already hold, so other cards don't move. Jiten exports every card
+    # at position 0, so tied positions are spread out just enough to give each note its own place.
+    moved = []
+    for nid, due in zip(ordered, sorted(position.values())):
+        last_position = max(due, last_position + 1)
+        if position[nid] == last_position:
+            continue
+        for cid in card_ids[nid]:
+            card = col.get_card(cid)
+            card.due = last_position
+            moved.append(card)
+    if moved:
+        col.update_cards(moved)
+    # Cards added later must still go to the end.
+    if last_position >= int(col.get_config("nextPos", 1)):
+        col.set_config("nextPos", last_position + 1, undoable=True)
+    return True
 
 
 def plan_deck_update(
@@ -478,6 +613,7 @@ def plan_deck_update(
     jiten_unique_word_count: int | None = None,
     jiten_word_count: int | None = None,
     jiten_children_count: int | None = None,
+    download_payload: dict[str, Any] | None = None,
 ) -> DeckUpdatePlan:
     deck = col.decks.get(int(link.anki_deck_id), default=False)
     deck_name = str(deck.get("name") or link.anki_deck_name) if isinstance(deck, dict) else link.anki_deck_name
@@ -505,10 +641,10 @@ def plan_deck_update(
     field_names_cache: dict[int, list[str]] = {}
     deck_children_cache: dict[int, set[int]] = {}
     deck_mid_counts: Counter[int] = Counter()
-    existing_id_keys: set[str] = set()
-    existing_text_keys_without_id: set[str] = set()
-    existing_words_without_reading: set[str] = set()
-    all_existing_text_keys: set[str] = set()
+    existing_id_keys: dict[str, list[int]] = {}
+    existing_text_keys_without_id: dict[str, list[int]] = {}
+    existing_words_without_reading: dict[str, list[int]] = {}
+    all_existing_text_keys: dict[str, list[int]] = {}
     existing_meta: dict[int, tuple[str | None, str | None, str, str, bool, str]] = {}
 
     custom_sync_mapping: NoteTypeMapping | None = None
@@ -549,13 +685,13 @@ def plan_deck_update(
             if stored_pair is not None:
                 id_key = make_id_key(stored_pair[0], stored_pair[1])
         if id_key:
-            existing_id_keys.add(id_key)
+            existing_id_keys.setdefault(id_key, []).append(nid)
         elif text_key:
-            existing_text_keys_without_id.add(text_key)
+            existing_text_keys_without_id.setdefault(text_key, []).append(nid)
             if word and not reading and not _is_kana_only(word):
-                existing_words_without_reading.add(word)
+                existing_words_without_reading.setdefault(word, []).append(nid)
         if text_key:
-            all_existing_text_keys.add(text_key)
+            all_existing_text_keys.setdefault(text_key, []).append(nid)
         enriched = _has_user_enriched_fields(fnames, values)
         content_fp = note_content_hash(raw_flds, raw_tags)
         existing_meta[nid] = (id_key, text_key, word, reading, enriched, content_fp)
@@ -567,20 +703,24 @@ def plan_deck_update(
     has_prev_id_keys = any(k.startswith("id:") for k in previously_imported_keys)
 
     to_add: list[IncomingNote] = []
+    add_ranks: list[int] = []
+    existing_ranks: dict[int, int] = {}
     already_present = 0
     skipped_deleted = 0
-    for note in incoming_notes:
-        is_present = False
+    for rank, note in enumerate(incoming_notes):
+        present: list[int] = []
         if note.id_key and note.id_key in existing_id_keys:
-            is_present = True
+            present = existing_id_keys[note.id_key]
         elif note.id_key and note.text_key and note.text_key in existing_text_keys_without_id:
-            is_present = True
+            present = existing_text_keys_without_id[note.text_key]
         elif not note.id_key and note.text_key and note.text_key in all_existing_text_keys:
-            is_present = True
+            present = all_existing_text_keys[note.text_key]
         elif note.word and note.word in existing_words_without_reading:
-            is_present = True
+            present = existing_words_without_reading[note.word]
 
-        if is_present:
+        if present:
+            for nid in present:
+                existing_ranks.setdefault(nid, rank)
             already_present += 1
             continue
 
@@ -596,6 +736,7 @@ def plan_deck_update(
             continue
 
         to_add.append(note)
+        add_ranks.append(rank)
 
     # Guardrail: only consider notes we explicitly recorded as imported by Jiten for this deck.
     to_remove: list[RemovableNote] = []
@@ -654,6 +795,7 @@ def plan_deck_update(
             missing_custom_notetype = True
     else:
         target_mid = _pick_target_notetype_id(col, deck_mid_counts, incoming_notes)
+    payload = download_payload or link.download_payload or {}
     return DeckUpdatePlan(
         anki_deck_id=int(link.anki_deck_id),
         anki_deck_name=deck_name,
@@ -679,6 +821,9 @@ def plan_deck_update(
         incoming_total=len(incoming_notes),
         deck_total_notes=len(notes_by_id),
         expected_new_order=list(link.expected_new_order),
+        use_jiten_order=bool(link.expected_new_order) and payload.get("order") != ORDER_RANDOM,
+        add_ranks=add_ranks,
+        existing_ranks=existing_ranks,
     )
 
 
@@ -782,6 +927,7 @@ def apply_deck_update(
     added_note_word_ids: dict[int, tuple[int, int]] = {}
     removed_note_ids: list[int] = []
     removed_word_keys: list[str] = []
+    follows_jiten_order = False
 
     try:
         if plan.to_add and model is not None:
@@ -859,6 +1005,12 @@ def apply_deck_update(
                     removed_word_keys.append(item.id_key)
                 if item.text_key:
                     removed_word_keys.append(item.text_key)
+
+        try:
+            follows_jiten_order = _apply_jiten_order(col, plan, added_note_ids)
+        except Exception as error:  # noqa: BLE001
+            # The notes are already added, so finish the update and leave them at the end.
+            print(f"Jiten Suite: could not keep Jiten's card order: {type(error).__name__}: {error}")
     finally:
         if undo_pos is not None and hasattr(col, "merge_undo_entries"):
             col.merge_undo_entries(undo_pos)
@@ -878,7 +1030,38 @@ def apply_deck_update(
         removed_word_keys=removed_word_keys,
         skipped_remove_count=skipped_remove,
         actual_new_order=actual_new_order,
+        follows_jiten_order=follows_jiten_order,
     )
+
+
+def apply_deck_updates(
+    col: Any,
+    selected: list[tuple[ImportedDeckLink, DeckUpdatePlan]],
+    *,
+    remove_unstudied: bool = True,
+) -> tuple[
+    list[tuple[ImportedDeckLink, DeckUpdatePlan, DeckUpdateResult]],
+    list[tuple[str, Exception]],
+]:
+    """Applies several updates as one undo entry. Returns (applied, errors), so one failure doesn't stop the rest."""
+    deck_word = "deck" if len(selected) == 1 else "decks"
+    undo_pos = (
+        col.add_custom_undo_entry(f"Jiten: Update {len(selected)} {deck_word}")
+        if hasattr(col, "add_custom_undo_entry")
+        else None
+    )
+    applied: list[tuple[ImportedDeckLink, DeckUpdatePlan, DeckUpdateResult]] = []
+    errors: list[tuple[str, Exception]] = []
+    for link, plan in selected:
+        try:
+            applied.append((link, plan, apply_deck_update(col, plan, remove_unstudied=remove_unstudied)))
+        except Exception as err:  # noqa: BLE001
+            errors.append((plan.anki_deck_name or link.anki_deck_name or "deck", err))
+        finally:
+            # Merge after every deck: Anki only keeps about 30 undo steps, so one merge at the end can fail.
+            if undo_pos is not None and hasattr(col, "merge_undo_entries"):
+                col.merge_undo_entries(undo_pos)
+    return applied, errors
 
 
 def import_custom_notes_into_collection(
@@ -975,7 +1158,7 @@ def merge_link_after_update(
             actual_existing = [nid for nid in result.actual_new_order if nid not in added_set]
             actual_existing_set = set(actual_existing)
             expected_existing = [nid for nid in prior_kept if nid in actual_existing_set]
-            if actual_existing == expected_existing:
+            if result.follows_jiten_order or actual_existing == expected_existing:
                 expected_order = list(result.actual_new_order)
             else:
                 expected_order = prior_kept

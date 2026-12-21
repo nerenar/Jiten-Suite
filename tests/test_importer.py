@@ -991,7 +991,7 @@ class MediaClientTests(unittest.TestCase):
                 )
 
                 # Real apply_deck_update + merge_link_after_update:
-                # 1) Untouched deck [A=100, B=101, C=102] gets D with lower due -> records actual [D, A, B, C].
+                # 1) Untouched deck [A=100, B=101, C=102] gets D, listed last by Jiten -> [A, B, C, D].
                 from jiten_suite.importer.updater import IncomingNote, apply_deck_update, plan_deck_update
 
                 did2 = int(col.decks.id("OrderUpdate"))
@@ -1017,15 +1017,14 @@ class MediaClientTests(unittest.TestCase):
                 res = apply_deck_update(col, plan, remove_unstudied=False)
                 self.assertEqual(len(res.added_note_ids), 1)
                 d_nid = res.added_note_ids[0]
-                # If Anki assigned D a lower due than 100, actual_new_order puts D first; verify both match.
                 self.assertIsNotNone(res.actual_new_order)
                 merged_untouched = merge_link_after_update(
                     link2, res, unique_word_count=4, word_count=40, children_deck_count=0, imported_at="2026-12-19T20:10:00Z"
                 )
                 self.assertEqual(merged_untouched.expected_new_order, res.actual_new_order)
-                self.assertEqual(merged_untouched.expected_new_order[0], d_nid)
+                self.assertEqual(merged_untouched.expected_new_order, base_nids + [d_nid])
 
-                # 2) Suspended New card A (at due=100) stays in exact due order when new card E (due<100) is added,
+                # 2) Suspended New card A keeps its place when new card E is added,
                 #    while reviewed card C (type=2) is cleanly dropped.
                 a_cid = int(col.db.scalar("select id from cards where nid = ?", base_nids[0]))
                 c_cid = int(col.db.scalar("select id from cards where nid = ?", base_nids[2]))
@@ -1040,7 +1039,7 @@ class MediaClientTests(unittest.TestCase):
                 merged_susp = merge_link_after_update(
                     merged_untouched, res_susp, unique_word_count=5, word_count=50, children_deck_count=0, imported_at="2026-12-19T20:12:00Z"
                 )
-                self.assertEqual(merged_susp.expected_new_order, [d_nid, e_nid, base_nids[0], base_nids[1]])
+                self.assertEqual(merged_susp.expected_new_order, [base_nids[0], base_nids[1], d_nid, e_nid])
                 self.assertNotIn(base_nids[2], merged_susp.expected_new_order)
                 col.sched.unsuspend_cards([a_cid])
                 self.assertEqual(
