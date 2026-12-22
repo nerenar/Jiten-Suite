@@ -209,6 +209,7 @@ class SuspendKnownDialog(QDialog):
         auto_scan: bool = False,
         decks: list[tuple[int, str]] | None = None,
     ) -> None:
+        previous_id = self._current_deck_id()
         if decks is not None:
             self._decks = list(decks)
             self.deck_combo.blockSignals(True)
@@ -217,11 +218,14 @@ class SuspendKnownDialog(QDialog):
                 self.deck_combo.addItem(name, did)
             self.deck_combo.blockSignals(False)
         idx = self.deck_combo.findData(int(deck_id))
-        if idx < 0:
-            self._update_subdecks_visible()
-            return
-        self.deck_combo.setCurrentIndex(idx)
+        if idx >= 0:
+            self.deck_combo.setCurrentIndex(idx)
         self._update_subdecks_visible()
+        # Refilling the list can change the deck without a signal, so drop the old deck's preview here.
+        if self._current_deck_id() != previous_id:
+            self._invalidate_plan()
+        if idx < 0:
+            return
         if auto_scan and not self._scanning:
             self._scan_clicked()
 
@@ -575,6 +579,7 @@ class ReorderFrequencyDialog(QDialog):
         root.addLayout(footer)
 
     def select_deck(self, deck_id: int, *, decks: list[tuple[int, str]] | None = None) -> None:
+        previous_id = self._current_deck_id()
         if decks is not None:
             self._decks = list(decks)
             self.deck_combo.blockSignals(True)
@@ -586,6 +591,9 @@ class ReorderFrequencyDialog(QDialog):
         if idx >= 0:
             self.deck_combo.setCurrentIndex(idx)
         self._update_subdecks_visible()
+        # Refilling the list can change the deck without a signal, so drop the old deck's preview here.
+        if self._current_deck_id() != previous_id:
+            self._invalidate_plan()
 
     def _current_deck_id(self) -> int | None:
         val = self.deck_combo.currentData()

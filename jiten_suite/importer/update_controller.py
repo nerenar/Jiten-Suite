@@ -13,6 +13,7 @@ from ..client import JitenClient, JitenError, MediaDeck, fetch_media_decks_batch
 from ..coverage.cache import utc_now_iso
 from ..imported_decks import ImportedDeckLink
 from ..settings import Settings
+from .importer import IMPORT_UNDO_NAME
 from .updater import (
     DeckUpdatePlan,
     DeckUpdateResult,
@@ -36,10 +37,14 @@ MAX_BG_UPDATE_CHECKS = 50
 UpdateSignature = tuple[str, int, int, int]
 
 
+# Undo steps that also change saved deck links.
+_LINK_UNDO_NAMES = ("Jiten: Update ", IMPORT_UNDO_NAME)
+
+
 @dataclass
 class _LinkChange:
     step: int
-    links: list[tuple[ImportedDeckLink, ImportedDeckLink]]
+    links: list[tuple[ImportedDeckLink | None, ImportedDeckLink]]  # (before, after); None if there was no link
     note_id: int
     added: bool
     undone: bool = False
@@ -493,16 +498,28 @@ class DeckUpdateController:
             return False
         changed = result.added_note_ids or result.removed_note_ids
         if changed:
-            status = self.host.mw.col.undo_status()
-            if not status.undo.startswith("Jiten: Update "):
-                return True
-            # Anki merges a multi-deck update into one step.
-            if not self.link_changes or self.link_changes[-1].step != status.last_step:
-                self.link_changes.append(
-                    _LinkChange(status.last_step, [], changed[0], bool(result.added_note_ids))
-                )
-            self.link_changes[-1].links.append((before, after))
+            self._track_link_change(before, after, changed[0], added=bool(result.added_note_ids))
         return True
+
+    def track_import(self, before: ImportedDeckLink | None, after: ImportedDeckLink, note_id: int) -> None:
+        """Lets undoing an import also undo its link, which matters when the Anki deck stays behind."""
+        self._track_link_change(before, after, note_id, added=True)
+
+    def _track_link_change(
+        self,
+        before: ImportedDeckLink | None,
+        after: ImportedDeckLink,
+        note_id: int,
+        *,
+        added: bool,
+    ) -> None:
+        status = self.host.mw.col.undo_status()
+        if not status.undo.startswith(_LINK_UNDO_NAMES):
+            return
+        # Anki merges a multi-deck update into one step.
+        if not self.link_changes or self.link_changes[-1].step != status.last_step:
+            self.link_changes.append(_LinkChange(status.last_step, [], note_id, added))
+        self.link_changes[-1].links.append((before, after))
 
     def _record_applied_update(
         self,
@@ -633,7 +650,7 @@ class DeckUpdateController:
         }
 
     def on_undo(self, out: Any) -> None:
-        if not out.operation.startswith("Jiten: Update "):
+        if not out.operation.startswith(_LINK_UNDO_NAMES):
             return
         for change in self.link_changes:
             if change.step == out.counter and not change.undone:
@@ -646,7 +663,7 @@ class DeckUpdateController:
             return
         col = self.host.mw.col
         status = col.undo_status()
-        if status.undo.startswith("Jiten: Update "):
+        if status.undo.startswith(_LINK_UNDO_NAMES):
             for change in self.link_changes:
                 if not change.undone:
                     continue
@@ -664,13 +681,19 @@ class DeckUpdateController:
             return
         profile = self.host.get_profile_name()
         links = self.host.imported_store.load(profile)
-        positions = {link.anki_deck_id: i for i, link in enumerate(links)}
         for before, after in change.links:
+            if before is None and not undo:
+                if self.host.imported_store.replaced_by(profile, after) is None:
+                    links.insert(0, after)
+                continue
             expected, target = (after, before) if undo else (before, after)
-            idx = positions.get(expected.anki_deck_id)
+            idx = next((i for i, link in enumerate(links) if link.anki_deck_id == expected.anki_deck_id), None)
             if idx is None or links[idx] != expected:
                 continue  # Never recreate a removed link or overwrite a newer one.
-            links[idx] = target
+            if target is None:
+                del links[idx]
+            else:
+                links[idx] = target
             if undo:
                 self.auto_update_attempted.add(_link_signature(after))
         self.host.imported_store.save(profile, links)

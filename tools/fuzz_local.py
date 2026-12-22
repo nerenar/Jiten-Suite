@@ -117,8 +117,9 @@ class World:
 
     def set_review(self, cid: int, due_in: int | None = None) -> None:
         due_in = self.rng.randint(-5, 90) if due_in is None else due_in
+        # Like Anki, reviewing or rescheduling a card in a filtered deck returns it to its home deck.
         self.col.db.execute("update cards set type=2, queue=2, due=?, ivl=?, factor=2500, reps=?, lapses=?,"
-                            " mod=mod+1 where id=?", self.col.sched.today + due_in, max(1, abs(due_in)),
+                            " did=case when odid then odid else did end, odid=0, odue=0, mod=mod+1 where id=?", self.col.sched.today + due_in, max(1, abs(due_in)),
                             self.rng.randint(1, 20), self.rng.randint(0, 3), cid)
 
     def build(self) -> None:
@@ -280,9 +281,10 @@ class World:
         if raw > mapping.EPOCH_SECONDS_THRESHOLD:
             return abs(got.timestamp() - raw) <= 1.5, f"{got} vs epoch {raw}"
         start = datetime.fromtimestamp(self.col.sched.day_cutoff - 86_400)
-        want_date = start.date() + timedelta(days=raw - self.col.sched.today)
+        # Converting there and back moves an hour the clocks skip (2:00 in spring) to the real one (3:00).
+        want = datetime.fromtimestamp((start + timedelta(days=raw - self.col.sched.today)).timestamp())
         local = got.astimezone()
-        return (local.date() == want_date and local.hour == start.hour), f"{local} vs {want_date} {start.hour}:00"
+        return (local.date() == want.date() and local.hour == want.hour), f"{local} vs {want:%Y-%m-%d %H}:00"
 
     def sync_and_check(self, label: str, full: bool = False) -> None:
         check = self.check

@@ -1091,6 +1091,45 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(self.push().ok)
         self.assertEqual(len(self.asked), 2)
 
+    def test_new_deck_with_only_duplicates_does_not_block_automatic_sync(self):
+        cat_a = self.card_of(self.add_note("猫", "ねこ", self.mining)).id
+        dog_a = self.card_of(self.add_note("犬", "いぬ", self.mining)).id
+        for cid in (cat_a, dog_a):
+            self.make_review(cid)
+        self.confirming()
+        self.assertTrue(self.push().ok)
+
+        cat_b = self.card_of(self.add_note("猫", "ねこ", self.other)).id
+        dog_b = self.card_of(self.add_note("犬", "いぬ", self.other)).id
+        bird_b = self.card_of(self.add_note("鳥", "とり", self.other)).id
+        self.make_review(cat_b, reviews_ago_days=(5,))
+        self.settings.decks.append(DeckSync(deck_id=self.other, deck_name="Other", note_types={
+            self.model["id"]: NoteTypeMapping(mid=self.model["id"], name=self.model["name"], word_field="Front",
+                                              reading_field="Back", template_ord=0, template_name="Recognition"),
+        }))
+
+        def automatic():
+            self.runner.start(automatic=True)
+            return self.results[-1]
+
+        self.assertTrue(automatic().ok)
+        # Reviewing a duplicate again, or studying another one for the first time, doesn't block it either.
+        self.add_revlog(cat_b, self.now_ms + 1000)
+        self.add_revlog(cat_a, self.now_ms + 1500)
+        result = automatic()
+        self.assertTrue(result.ok)
+        self.assertEqual(result.cards_sent, 1)
+        self.make_review(dog_b, reviews_ago_days=(5,))
+        self.assertTrue(automatic().ok)
+        self.assertEqual(len(self.asked), 1)
+
+        # A word of its own still needs a preview, and isn't sent to Jiten for matching before that.
+        self.make_review(bird_b)
+        self.assertEqual(automatic().error_kind, "confirm")
+        self.assertNotIn("鳥", [word for call in self.jiten.resolve_calls for word, _ in call])
+        self.assertTrue(self.push().ok)
+        self.assertEqual(len(self.asked), 2)
+
     def test_cancelling_preview_preserves_previous_last_sync_meta(self):
         cat_cid = self.card_of(self.add_note("猫", "ねこ", self.mining)).id
         self.make_review(cat_cid)

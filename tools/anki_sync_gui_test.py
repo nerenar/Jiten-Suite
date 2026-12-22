@@ -89,6 +89,12 @@ def _trigger_phone(tag, on_ready):
     _wait_for_phone(tag, on_ready)
 
 def _sync_once(on_done):
+    endpoint = os.environ["SYNC_ENDPOINT"]
+    if not (mw.pm.sync_endpoint() or "").startswith("http://127.0.0.1:"):
+        mw.pm.set_custom_sync_url(endpoint)
+        mw.pm.set_current_sync_url(endpoint)
+    if not (mw.pm.sync_endpoint() or "").startswith("http://127.0.0.1:"):
+        raise RuntimeError(f"Refusing to sync against non-local endpoint: {mw.pm.sync_endpoint()!r}")
     fired = [False]
     def on_finish():
         if fired[0]:
@@ -390,6 +396,7 @@ def main() -> int:
                 TMPDIR=private_tmp,
                 QT_QPA_PLATFORM="offscreen",
                 XDG_DATA_HOME=xdg_data,
+                SYNC_ENDPOINT=endpoint,
                 JITEN_SYNC_TEST_OUT=out_path,
                 JITEN_SYNC_TEST_CFG=json.dumps(cfg),
                 JITEN_SYNC_TEST_PHASE=phase,

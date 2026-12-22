@@ -20,6 +20,9 @@ WORD_FIELD_CANDIDATES = ("expression", "word", "vocabulary", "vocab", "kanji", "
 READING_FIELD_CANDIDATES = ("expressionreading", "reading", "kana", "expressionfurigana", "furigana")
 
 
+IMPORT_UNDO_NAME = "Import Jiten deck"
+
+
 class ImportValidationError(ValueError):
     pass
 
@@ -133,17 +136,22 @@ def _extract_note_id(entry: Any) -> int | None:
 
 
 def _default_import_request(apkg_path: str) -> Any:
-    from anki.collection import ImportAnkiPackageOptions, ImportAnkiPackageRequest
+    from anki.collection import ImportAnkiPackageRequest
+
+    try:
+        from anki.collection import ImportAnkiPackageOptions
+    except ImportError:  # Anki 23.10 only has it here.
+        from anki.import_export_pb2 import ImportAnkiPackageOptions
 
     kwargs: dict[str, Any] = {
         "merge_notetypes": False,
         "with_scheduling": False,
-        "with_deck_configs": False,
+        # Never overwrite an existing user-customized Lapis note type (enum value 2 = NEVER).
+        "update_notetypes": 2,
     }
     try:
-        # Never overwrite an existing user-customized Lapis note type (enum value 2 = NEVER).
-        opts = ImportAnkiPackageOptions(update_notetypes=2, **kwargs)
-    except (TypeError, ValueError):
+        opts = ImportAnkiPackageOptions(with_deck_configs=False, **kwargs)
+    except (TypeError, ValueError):  # Anki 23.10 has no with_deck_configs option.
         opts = ImportAnkiPackageOptions(**kwargs)
     return ImportAnkiPackageRequest(package_path=apkg_path, options=opts)
 
@@ -207,6 +215,15 @@ def _mids_in_deck(col: Any, deck_id: int, limit: int = 20) -> list[int]:
 
 def _clean_deck_segment(text: str) -> str:
     return " ".join((text or "").replace("::", " - ").split()).strip()
+
+
+def _destination_deck_name(leaf: str, parent_deck: str) -> str:
+    """The full Anki deck name for an import, placed under the parent deck unless it already names it."""
+    leaf = _clean_deck_segment(leaf)
+    parent = normalize_parent_deck(parent_deck)
+    if parent and leaf and leaf.lower() != parent.lower() and not leaf.lower().startswith(parent.lower() + "::"):
+        return f"{parent}::{leaf}"
+    return leaf
 
 
 def _format_deck_leaf_name(name: str, name_prefix: str) -> str:
@@ -333,7 +350,7 @@ def import_apkg_into_collection(
     """
     before_decks = _deck_snapshot(col)
     undo_pos = (
-        col.add_custom_undo_entry("Import Jiten deck")
+        col.add_custom_undo_entry(IMPORT_UNDO_NAME)
         if hasattr(col, "add_custom_undo_entry")
         else None
     )

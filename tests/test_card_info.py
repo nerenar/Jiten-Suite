@@ -885,6 +885,15 @@ class ControllerTests(unittest.TestCase):
         nonce = self._extract_nonce(out)
         self.assertEqual((self.ctrl._states[nonce].word_id, self.ctrl._states[nonce].reading_index), (1467640, 0))
 
+    def test_slow_audio_is_allowed_to_play_when_the_button_is_clicked(self):
+        card = self._make_card(101, 10, 1, ["猫", "ねこ", "<!-- jiten:1467640:0 -->"])
+        nonce = self._extract_nonce(self.ctrl.on_card_will_show("<p>A</p>", card, "reviewAnswer"))
+        events: list[object] = []
+        self.reviewer_web.setPlaybackRequiresGesture = events.append
+        self.ctrl.run_background = lambda work, ok, fail: events.append("download")
+        self.ctrl.on_js_message((False, None), f"jiten_ci:{nonce}:play_word", self.reviewer)
+        self.assertEqual(events, [False, "download"])  # lifting it after the download is too late
+
     def test_tts_playback_uses_account_voices_caches_and_falls_back_on_403(self):
         card = self._make_card(101, 10, 1, ["猫", "ねこ", "<!-- jiten:1467640:0 -->"])
         out = self.ctrl.on_card_will_show("<p>A</p>", card, "reviewAnswer")

@@ -344,14 +344,9 @@ class _Push:
         self.result.config_problems = self.scan.problems
         self.result.unmapped_note_types = self.scan.unmapped_note_types
         if self.automatic and self.r.confirm is not None:
-            confirmed = self._confirmed_tokens()
-            # Only block automatic sync when an unconfirmed deck/mapping actually has unsent cards.
-            unconfirmed_unseen = any(
-                self.scan.token_of.get(cid) not in confirmed
-                and (cid not in self.previous or self.previous[cid].rsplit(":", 1)[0] != self.scan.current[cid])
-                for cid in self.scan.texts
-            )
-            if unconfirmed_unseen:
+            # Never look up words from an unconfirmed deck/mapping. Cards whose word is already known go on to
+            # _after_resolve: duplicates of a confirmed deck's words need no preview, the rest still ask there.
+            if self._has_unknown_unconfirmed_words():
                 return self._fail(_CONFIRM_MSG, "confirm")
         by_parse: dict[bool, set[tuple[str, str]]] = {}
         for cid, text in self.scan.texts.items():
@@ -377,6 +372,27 @@ class _Push:
         if len(self.resolve_batches) > 1 or sum(len(b) for _, b in self.resolve_batches) > 20:
             self.show_progress = True
         self._next_resolve_batch()
+
+    def _has_unknown_unconfirmed_words(self) -> bool:
+        confirmed = self._confirmed_tokens()
+        known: set[tuple[bool, tuple[str, str]]] = set()
+        unconfirmed: set[tuple[bool, tuple[str, str]]] = set()
+        for cid, text in self.scan.texts.items():
+            pair = (self.scan.parse_of.get(cid, False), text)
+            if self.scan.token_of.get(cid) in confirmed:
+                known.add(pair)
+            elif cid not in self.scan.embedded_ids and (
+                cid not in self.previous or self.previous[cid].rsplit(":", 1)[0] != self.scan.current[cid]
+            ):
+                unconfirmed.add(pair)
+        unknown = unconfirmed - known
+        for parse_mode in {parse for parse, _ in unknown}:
+            cached = self.r.store.get_resolved(
+                self.settings.base_url, parse_mode, time.time(), RESOLVE_MAX_AGE, RESOLVE_MAX_AGE_UNMATCHED
+            )
+            if any(parse == parse_mode and text not in cached for parse, text in unknown):
+                return True
+        return False
 
     # Cache after each resolve batch so large first syncs checkpoint cleanly.
     def _next_resolve_batch(self) -> None:

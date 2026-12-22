@@ -208,6 +208,28 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
         cache.append_page(tab="planning", decks=p3, total_items=3, sort_by="totalCoverage", today="2026-12-12")
         self.assertFalse(cache.tabs["planning"].has_more)
 
+    def test_known_words_from_long_ago_are_not_todays_baseline(self) -> None:
+        def fetch(cache: ProfileCache, day: str, known: int) -> None:
+            cache.update_from_fetch(
+                tab="ongoing", decks=[], total_items=0, sort_by="totalCoverage",
+                known_words=KnownWordAmounts(mature=known), fetched_at=f"{day}T12:00:00Z", today=day,
+            )
+
+        cache = ProfileCache()
+        fetch(cache, "2026-11-01", 5000)
+        fetch(cache, "2026-12-10", 5800)
+        self.assertEqual(cache.known_delta(today="2026-12-10"), 0)
+        fetch(cache, "2026-12-11", 5805)
+        self.assertEqual(cache.known_delta(today="2026-12-11"), 5)
+        self.assertEqual(cache.known_week_delta(today="2026-12-11"), 5)
+
+        # Loading another page first on the next day must not bring the old total back.
+        cache = ProfileCache()
+        fetch(cache, "2026-11-01", 5000)
+        cache.append_page(tab="ongoing", decks=[], total_items=0, sort_by="totalCoverage", today="2026-12-10")
+        fetch(cache, "2026-12-10", 5800)
+        self.assertEqual(cache.known_delta(today="2026-12-10"), 0)
+
     def test_staleness_checks(self) -> None:
         cache = ProfileCache(account_key_id="a")
         self.assertTrue(cache.is_tab_stale("ongoing", sort_by="totalCoverage", max_age_minutes=15, now=1000.0))

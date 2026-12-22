@@ -377,6 +377,52 @@ class SettingsDialogBackupTests(unittest.TestCase):
         self.assertEqual(dialog.deck_list.count(), 1)
         self.assertEqual(dialog._saved_config["decks"][0]["deck_id"], 42)
 
+    def test_outside_changes_keep_unsaved_update_and_rank_edits(self):
+        def outside(**card_info) -> Settings:
+            s = Settings(api_key="ak_test")
+            s.coverage.collapsed = True
+            for key, value in card_info.items():
+                setattr(s.card_info, key, value)
+            return s
+
+        saved = []
+        dialog = self._make_dialog(settings=Settings(api_key="ak_test"), on_save=saved.append)
+        self.addCleanup(dialog.force_close)
+        self.assertTrue(dialog.imp_remove_unstudied_check.isChecked())
+        dialog.imp_remove_unstudied_check.setChecked(False)
+        dialog._ci_show_overall = False
+        dialog._ci_hidden_list_ids = {7}
+        dialog._ci_hidden_media_types = {1}
+        dialog._ci_rank_order = ["media:2", "overall"]
+        edited = dialog._collect().to_config()
+
+        # Collapsing Coverage saves settings that still have the old checkbox and ranks.
+        for _ in range(2):
+            dialog.sync_external_state(outside())
+        now = dialog._collect().to_config()
+        self.assertTrue(now["coverage"]["collapsed"])
+        self.assertFalse(now["importer"]["remove_removed_new_cards"])
+        self.assertEqual(now["card_info"], edited["card_info"])
+        self.assertNotEqual(now, dialog._saved_config)  # Still counts as unsaved.
+
+        dialog._save_clicked()
+        self.assertFalse(saved[-1].importer.remove_removed_new_cards)
+        self.assertEqual(saved[-1].to_config()["card_info"], edited["card_info"])
+
+    def test_outside_update_and_rank_changes_still_reach_settings(self):
+        dialog = self._make_dialog(settings=Settings(api_key="ak_test"))
+        self.addCleanup(dialog.force_close)
+        changed = Settings(api_key="ak_test")
+        changed.importer.remove_removed_new_cards = False
+        changed.card_info.show_overall_rank = False
+        changed.card_info.hidden_frequency_list_ids = [7]
+        dialog.sync_external_state(changed)
+        self.assertFalse(dialog.imp_remove_unstudied_check.isChecked())
+        self.assertFalse(dialog._ci_show_overall)
+        self.assertEqual(dialog._ci_hidden_list_ids, {7})
+        self.assertEqual(dialog._collect().to_config()["card_info"], dialog._saved_config["card_info"])
+        self.assertFalse(dialog._saved_config["importer"]["remove_removed_new_cards"])
+
     def test_importer_dialog_initializes_and_respects_sync_toggle(self):
         from jiten_suite.client import DeckPage, MediaDeck
         from jiten_suite.importer.ui import ImporterDialog
@@ -1037,6 +1083,123 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         )
         self.addCleanup(dlg.force_close)
         self.assertEqual(dlg.deck_combo.currentData(), 1)
+
+    def test_reopening_deck_tools_for_another_deck_drops_the_old_preview(self):
+        from jiten_suite.deck_tools.ui import ReorderFrequencyDialog, SuspendKnownDialog
+        from jiten_suite.settings import DeckToolsSettings
+
+        decks = [(1, "Anime A"), (2, "Zeta B")]
+        suspend = SuspendKnownDialog(
+            None, decks=decks, defaults=DeckToolsSettings(), on_scan=lambda *a: None, on_apply=lambda *a: None,
+            get_batches=lambda: [], on_revert=lambda *a: None,
+        )
+        reorder = ReorderFrequencyDialog(
+            None, decks=decks, has_api_key=False, on_fetch_custom_lists=lambda done: None,
+            on_preview=lambda *a: None, on_apply=lambda *a: None,
+        )
+        for dlg in (suspend, reorder):
+            self.addCleanup(dlg.force_close)
+            for scanning in (False, True):
+                with self.subTest(dialog=type(dlg).__name__, scanning=scanning):
+                    dlg.select_deck(2, decks=decks)
+                    dlg._plan = object()
+                    dlg.apply_btn.setEnabled(True)
+                    dlg._scanning = scanning
+                    gen = dlg._request_gen
+
+                    # The first deck is the one Qt doesn't send a change signal for.
+                    dlg.select_deck(1, decks=decks)
+                    self.assertEqual(dlg.deck_combo.currentData(), 1)
+                    self.assertIsNone(dlg._plan)
+                    self.assertFalse(dlg.apply_btn.isEnabled())
+                    self.assertGreater(dlg._request_gen, gen)  # a scan still running is ignored
+
+    def _importer_dialog(self, settings=None, **callbacks):
+        from jiten_suite.importer.ui import ImporterDialog
+
+        args = dict(
+            on_open_settings=lambda: None, on_fetch_decks=lambda *_a: None, on_fetch_detail=lambda *_a: None,
+            on_count=lambda *_a, **_kw: None, on_get_cached_count=lambda *_a, **_kw: None,
+            on_get_cached_detail=lambda *_a, **_kw: None, on_load_cover=lambda *_a: None,
+            on_import=lambda *_a, **_kw: None, on_save_prefs=lambda *_a: None,
+        )
+        args.update(callbacks)
+        dlg = ImporterDialog(None, settings=settings or Settings(setup_done=True), **args)
+        self.addCleanup(dlg.force_close)
+        return dlg
+
+    def test_import_range_is_not_capped_at_the_decks_current_size(self):
+        from jiten_suite.client import DOWNLOAD_TYPE_TOP_DECK_FREQ, DOWNLOAD_TYPE_TOP_GLOBAL_FREQ, MediaDeck
+        from jiten_suite.settings import DEFAULT_MAX_DECK_RANGE, MAX_GLOBAL_FREQ
+
+        payloads, prefs = [], []
+        dlg = self._importer_dialog(on_import=lambda _did, p, *_a, **_kw: payloads.append(p), on_save_prefs=prefs.append)
+
+        def do_import():
+            dlg._busy_import = False
+            dlg._import_clicked()
+            return payloads[-1]["maxFrequency"], prefs[-1].max_frequency
+
+        small = MediaDeck(1, 1, "Small", unique_word_count=300)
+        big = MediaDeck(2, 1, "Big", unique_word_count=12_000)
+        dlg._select_root_deck(small)
+        self.assertEqual(dlg.max_freq_spin.value(), 300)  # the box still shows the deck's size
+        self.assertEqual(do_import(), (DEFAULT_MAX_DECK_RANGE, DEFAULT_MAX_DECK_RANGE))
+
+        # Changing another option on a small deck doesn't shrink the range for the next one.
+        dlg.exclude_kana_check.setChecked(True)
+        dlg._select_root_deck(big)
+        self.assertEqual(dlg.max_freq_spin.value(), DEFAULT_MAX_DECK_RANGE)
+        self.assertEqual(do_import()[0], DEFAULT_MAX_DECK_RANGE)
+
+        # Reaching the end of a big deck also leaves room for new words.
+        dlg.max_freq_spin.setValue(12_000)
+        self.assertEqual(do_import()[0], MAX_GLOBAL_FREQ)
+
+        # A smaller range is the user's choice and is kept as typed.
+        dlg._select_root_deck(small)
+        dlg.max_freq_spin.setValue(100)
+        self.assertEqual(do_import(), (100, 100))
+
+        # A global frequency limit doesn't carry over to a deck range.
+        combo = dlg.manual_type_combo
+        combo.setCurrentIndex(combo.findData(DOWNLOAD_TYPE_TOP_GLOBAL_FREQ))
+        self.assertEqual(do_import()[0], 30_000)
+        combo.setCurrentIndex(combo.findData(DOWNLOAD_TYPE_TOP_DECK_FREQ))
+        self.assertEqual(do_import()[0], DEFAULT_MAX_DECK_RANGE)
+
+    def test_importing_into_a_deck_with_cards_asks_first(self):
+        from jiten_suite.client import MediaDeck
+        from jiten_suite.importer import ui as importer_ui
+
+        imports, destination = [], ["Jiten - Ongoing", 50]
+        dlg = self._importer_dialog(
+            Settings(api_key="ak_test", setup_done=True),
+            on_import=lambda *_a, **_kw: imports.append(1),
+            on_count_destination=lambda *_a, **_kw: tuple(destination),
+        )
+        dlg._select_root_deck(MediaDeck(0, 0, "Jiten - Ongoing", media_list_status=2))
+        yes = importer_ui._enum(importer_ui.QMessageBox, "StandardButton", "Yes")
+        no = importer_ui._enum(importer_ui.QMessageBox, "StandardButton", "No")
+        with patch.object(importer_ui.QMessageBox, "question", return_value=no) as ask:
+            dlg._import_clicked()
+            self.assertEqual(imports, [])
+            self.assertIn("already has 50 cards", ask.call_args.args[2])
+            ask.return_value = yes
+            dlg._import_clicked()
+            self.assertEqual(imports, [1])
+
+            # Nothing to ask about for a new or empty deck, or a custom note type (which skips duplicates).
+            ask.reset_mock()
+            dlg._busy_import = False
+            destination[:] = ["", 0]
+            dlg._import_clicked()
+            dlg._busy_import = False
+            destination[:] = ["Jiten - Ongoing", 50]
+            dlg._selected_notetype_id, dlg._selected_field_map = 5, {"Front": "Expression"}
+            dlg._import_clicked()
+            ask.assert_not_called()
+            self.assertEqual(len(imports), 3)
 
     def test_all_dialogs_construct_and_close_cleanly(self):
         from jiten_suite.card_info.ranks_ui import FrequencyRanksDialog

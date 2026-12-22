@@ -29,6 +29,8 @@ from .cache import RateLimiter, SessionCache
 from .field_map import list_anki_notetypes
 from .importer import (
     ImportResult,
+    _clean_deck_segment,
+    _destination_deck_name,
     import_apkg_into_collection,
     query_new_card_note_order,
     register_deck_with_sync,
@@ -694,7 +696,11 @@ class ImporterController:
                                 imported_note_word_ids=tracking.note_word_ids,
                             )
                         try:
+                            replaced_link = self.imported_store.replaced_by(profile, recorded_link)
                             self.imported_store.record(profile, recorded_link)
+                            # Undoing a new deck hides its link by itself, unless it replaced an older link.
+                            if result.added_note_ids and (replaced_link is not None or not result.primary_deck_is_new):
+                                self._updater.track_import(replaced_link, recorded_link, result.added_note_ids[0])
                         except OSError as err:
                             link_save_error = err
                             recorded_link = None
@@ -772,18 +778,12 @@ class ImporterController:
         """Disambiguates target_name if that Anki deck already exists and is linked to a different Jiten deck."""
         if self.imported_store is None:
             return target_name
-        from .importer import _clean_deck_segment
-        from ..settings import normalize_parent_deck
-
         leaf = _clean_deck_segment(target_name)
         if not leaf:
             return target_name
-        parent = normalize_parent_deck(parent_deck)
 
         def full_name(candidate_leaf: str) -> str:
-            if parent and candidate_leaf.lower() != parent.lower() and not candidate_leaf.lower().startswith(parent.lower() + "::"):
-                return f"{parent}::{candidate_leaf}"
-            return candidate_leaf
+            return _destination_deck_name(candidate_leaf, parent_deck)
 
         existing_id = col.decks.id_for_name(full_name(leaf))
         if existing_id is None:
@@ -806,6 +806,33 @@ class ImporterController:
             if col.decks.id_for_name(full_name(candidate)) is None:
                 return candidate
         return candidate
+
+    def _cards_in_destination(
+        self,
+        target_deck_name: str,
+        parent_deck: str,
+        *,
+        jiten_deck_id: int = 0,
+        study_deck_id: int = 0,
+    ) -> tuple[str, int]:
+        """Returns (deck name, card count) for the Anki deck an import would go into, or ("", 0) if it's new."""
+        col = getattr(self.mw, "col", None)
+        if col is None or not target_deck_name:
+            return "", 0
+        if self.imported_store is not None and self.get_profile_name is not None:
+            target_deck_name = self._avoid_linked_name_collision(
+                col,
+                self.get_profile_name(),
+                target_deck_name,
+                parent_deck=parent_deck,
+                jiten_deck_id=jiten_deck_id,
+                study_deck_id=study_deck_id,
+            )
+        name = _destination_deck_name(target_deck_name, parent_deck)
+        did = col.decks.id_for_name(name) if name else None
+        if did is None:
+            return "", 0
+        return name, int(col.db.scalar("select count() from cards where did = ? or odid = ?", did, did) or 0)
 
     def _get_link_for_jiten_deck(self, jiten_deck_id: int) -> ImportedDeckLink | None:
         col = getattr(self.mw, "col", None)
@@ -976,6 +1003,7 @@ class ImporterController:
             on_get_link=self._get_link_for_jiten_deck,
             on_get_study_link=self._get_link_for_study_deck,
             on_open_update=self._open_update_from_importer,
+            on_count_destination=self._cards_in_destination,
             on_get_linked_ids=self._get_linked_jiten_ids,
             on_get_linked_study_ids=self._get_linked_study_ids,
             on_list_notetypes=self.list_anki_notetypes,

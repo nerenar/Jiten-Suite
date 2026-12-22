@@ -35,6 +35,7 @@ from jiten_suite.client import (
     resolve_cover_url,
 )
 from jiten_suite.importer.importer import (
+    _default_import_request,
     ImportValidationError,
     detect_lapis_fields,
     import_apkg_into_collection,
@@ -478,6 +479,34 @@ class ImporterTests(unittest.TestCase):
         )
         self.assertEqual(reg.status, "unavailable")
         self.assertEqual(saved, [])
+
+    def test_import_request_on_current_and_oldest_supported_anki(self) -> None:
+        import anki.collection
+        import anki.import_export_pb2 as pb2
+
+        def check(request) -> None:
+            self.assertEqual(request.package_path, "/tmp/deck.apkg")
+            self.assertEqual(request.options.update_notetypes, 2)  # Never overwrites the user's note type.
+            self.assertFalse(request.options.merge_notetypes)
+            self.assertFalse(request.options.with_scheduling)
+
+        check(_default_import_request("/tmp/deck.apkg"))
+
+        # Anki 23.10: not exported from anki.collection, and no with_deck_configs option.
+        real_options = pb2.ImportAnkiPackageOptions
+
+        def old_options(**kwargs):
+            if "with_deck_configs" in kwargs:
+                raise ValueError('Protocol message ImportAnkiPackageOptions has no "with_deck_configs" field.')
+            return real_options(**kwargs)
+
+        with (
+            patch.object(anki.collection, "ImportAnkiPackageOptions"),
+            patch.object(pb2, "ImportAnkiPackageOptions", old_options),
+        ):
+            del anki.collection.ImportAnkiPackageOptions
+            check(_default_import_request("/tmp/deck.apkg"))
+        self.assertIs(anki.collection.ImportAnkiPackageOptions, real_options)
 
 
 class MediaClientTests(unittest.TestCase):

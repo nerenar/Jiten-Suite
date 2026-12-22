@@ -16,7 +16,7 @@ from jiten_suite.coverage.cache import ProfileCache
 from jiten_suite.coverage.render import render_widget
 from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
 from jiten_suite.importer.updater import (
-    PROTECTED_UPCOMING_CARDS,
+    PROTECTED_UPCOMING_NOTES,
     IncomingNote,
     DeckUpdateResult,
     apply_deck_update,
@@ -1010,6 +1010,96 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 self.assertIsNone(store.find_by_anki_deck("Main", did))
             finally:
                 col.close()
+
+    def test_links_capped_at_the_decks_old_size_are_repaired(self) -> None:
+        def loaded_max(saved_max: int, words: int, dtype: int = 3) -> int:
+            link = ImportedDeckLink(
+                anki_deck_id=1, jiten_deck_id=7, jiten_unique_word_count=words,
+                download_payload={"downloadType": dtype, "minFrequency": 0, "maxFrequency": saved_max},
+            )
+            return ImportedDeckLink.from_dict(link.to_dict()).download_payload["maxFrequency"]
+
+        self.assertEqual(loaded_max(300, 300), 5000)
+        self.assertEqual(loaded_max(300, 300, dtype=4), 5000)
+        self.assertEqual(loaded_max(12_000, 12_000), 200_000)
+        self.assertEqual(loaded_max(5000, 300), 5000)
+        self.assertEqual(loaded_max(300, 1000), 300)  # chosen by the user
+        self.assertEqual(loaded_max(300, 300, dtype=2), 300)  # a global frequency range
+
+    def test_undoing_an_import_never_leaves_a_wrong_link(self) -> None:
+        from types import SimpleNamespace
+        from jiten_suite.covers import CoverCache
+        from jiten_suite.importer import controller as controller_module
+
+        class _ImmediateQueryOp:
+            def __init__(self, *, parent, op, success):
+                self.parent, self.op, self.success = parent, op, success
+
+            def failure(self, _on_failure):
+                return self
+
+            def run_in_background(self):
+                self.success(self.op(self.parent.col))
+
+        apkg = _build_apkg_bytes([
+            (1, _make_lapis_fields("猫", "ねこ", word_id=1), ""), (2, _make_lapis_fields("犬", "いぬ", word_id=2), "")
+        ])
+        for case in ("new deck", "existing deck", "replaces an older link"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                col, old_did, _model = self._setup_collection(tmp)
+                try:
+                    basic = col.models.by_name("Basic")
+                    store = ImportedDeckStore(tmp)
+                    mw = SimpleNamespace(col=col, reset=lambda: None)
+                    ctrl = controller_module.ImporterController(
+                        mw=mw, cover_cache=CoverCache(tmp), get_settings=Settings, save_settings=lambda _: None,
+                        get_profile_gen=lambda: 1, anki_closing=lambda: False, open_settings=lambda: None,
+                        run_background=lambda work, ok, _fail: ok(work()), get_profile_name=lambda: "Main",
+                        imported_store=store,
+                    )
+                    ctrl.make_client = lambda _settings=None: SimpleNamespace(download_deck=lambda *_a: apkg)
+                    before = []
+                    if case == "existing deck":
+                        mine = col.new_note(basic)
+                        mine["Front"] = "mine"
+                        col.add_note(mine, col.decks.id("Show"))
+                        self.assertEqual(ctrl._cards_in_destination("Show", ""), ("Show", 1))
+                    else:
+                        self.assertEqual(ctrl._cards_in_destination("Show", ""), ("", 0))
+                    if case == "replaces an older link":
+                        store.record("Main", ImportedDeckLink(old_did, 7, "Jiten::Test Anime"))
+                        before = store.live_links("Main", col)
+                    decks_before = {d.name for d in col.decks.all_names_and_ids()}
+                    notes_before = col.note_count()
+
+                    done = []
+                    with patch.object(controller_module, "QueryOp", _ImmediateQueryOp):
+                        ctrl._download_and_import(
+                            7, {"downloadType": 1}, "", "", "Show", False, None, lambda _msg: None,
+                            lambda result, error: done.append((result, error)), unique_word_count=2,
+                            target_notetype_id=basic["id"], custom_field_map={"Front": "Expression"},
+                        )
+                    self.assertIsNone(done[0][1])
+                    self.assertEqual(col.undo_status().undo, "Import Jiten deck")
+                    after = store.live_links("Main", col)
+                    self.assertEqual([link.anki_deck_name for link in after], ["Show"])
+
+                    # One undo removes the notes, a deck made for them and the link.
+                    out = col.undo()
+                    ctrl.on_undo(out)
+                    ctrl.on_operation_did_execute(out.changes)
+                    self.assertEqual(col.note_count(), notes_before)
+                    self.assertEqual({d.name for d in col.decks.all_names_and_ids()}, decks_before)
+                    self.assertEqual(store.live_links("Main", col), before)
+
+                    ctrl.on_operation_did_execute(col.redo().changes)
+                    self.assertEqual(col.note_count(), notes_before + 2)
+                    self.assertEqual(store.live_links("Main", col), after)
+
+                    ctrl.on_undo(col.undo())
+                    self.assertEqual(store.live_links("Main", col), before)
+                finally:
+                    col.close()
 
     def test_ascii_jmdict_cards_match_cleanly_on_recheck(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2415,7 +2505,7 @@ class JitenOrderUpdateTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _protect(self, count: int) -> None:
-        patcher = patch("jiten_suite.importer.updater.PROTECTED_UPCOMING_CARDS", count)
+        patcher = patch("jiten_suite.importer.updater.PROTECTED_UPCOMING_NOTES", count)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -2616,7 +2706,7 @@ class JitenOrderUpdateTests(unittest.TestCase):
         self.assertEqual([c.due for w in "猫犬" for c in self.col.get_note(self.nids[w]).cards()], before)
 
     def test_next_new_cards_never_move(self) -> None:
-        self.assertEqual(PROTECTED_UPCOMING_CARDS, 50)
+        self.assertEqual(PROTECTED_UPCOMING_NOTES, 50)
         self._protect(3)
         self._add("猫犬鳥山川空")
         self.col.sched.suspend_cards([self._card("犬").id])  # suspended, so 山 is the third upcoming card
@@ -2676,6 +2766,15 @@ class JitenOrderUpdateTests(unittest.TestCase):
         self._update(self._link("猫犬鳥山川"), "花川山鳥犬猫")
         self.assertEqual(self._positions("猫犬鳥山"), before)
         self.assertEqual(self._order(), "猫犬鳥山花川")
+
+    def test_words_with_several_cards_count_once_toward_the_protection(self) -> None:
+        # With sibling burying, Anki shows one card per word a day, so counting cards would protect fewer days.
+        self._protect(3)
+        self._add("猫犬鳥山川", model="Basic (and reversed card)")
+        before = self._positions("猫犬鳥")
+        self._update(self._link("猫犬鳥山川"), "花川山鳥犬猫")
+        self.assertEqual(self._positions("猫犬鳥"), before)
+        self.assertEqual(self._order(), "猫犬鳥花川山")
 
     def test_fewer_new_cards_than_the_limit_only_sorts_added_words(self) -> None:
         self._protect(50)

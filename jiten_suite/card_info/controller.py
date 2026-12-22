@@ -1400,6 +1400,11 @@ class CardInfoController:
         expected_key = settings.account_key_id
         state.audio_loading_key = audio_key
         self._update_dom(context, state)
+        # With Anki's autoplay off, the page only allows sound for 5 seconds after a click. Lift that now,
+        # because it's too late once a slow clip arrives. Anki turns it back on for the next card.
+        allow_late_audio = getattr(_webview_of(context), "setPlaybackRequiresGesture", None)
+        if allow_late_audio is not None:
+            allow_late_audio(False)
 
         def work() -> tuple[tuple[int, int] | None, str, str, bool]:
             client = JitenClient(settings.base_url, settings.api_key, timeout=25.0)

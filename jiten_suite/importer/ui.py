@@ -86,6 +86,7 @@ from ..settings import (
     MAX_GLOBAL_FREQ,
     Settings,
     normalize_parent_deck,
+    open_ended_max,
 )
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -602,6 +603,7 @@ class ImporterDialog(QDialog):
         on_unlink_deck: Callable[[int], tuple[bool, str]] | None = None,
         on_get_link: Callable[[int], Any] | None = None,
         on_get_study_link: Callable[[int], Any] | None = None,
+        on_count_destination: Callable[..., tuple[str, int]] | None = None,
         on_open_update: Callable[[Any, MediaDeck | None], None] | None = None,
         on_get_linked_ids: Callable[[], set[int]] | None = None,
         on_get_linked_study_ids: Callable[[], set[int]] | None = None,
@@ -628,6 +630,7 @@ class ImporterDialog(QDialog):
         self.on_unlink_deck = on_unlink_deck
         self.on_get_link = on_get_link
         self.on_get_study_link = on_get_study_link
+        self.on_count_destination = on_count_destination
         self.on_open_update = on_open_update
         self.on_get_linked_ids = on_get_linked_ids
         self.on_get_linked_study_ids = on_get_linked_study_ids
@@ -1395,6 +1398,15 @@ class ImporterDialog(QDialog):
         self.exclude_mature_check.setChecked(opt.exclude_mature_mastered_blacklisted)
         self.exclude_tracked_check.setChecked(opt.exclude_all_tracked_words)
 
+    def _chosen_max_freq(self) -> int:
+        """The top of the range to save, which can be higher than the deck's current size shown in the box."""
+        shown = self.max_freq_spin.value()
+        if shown < self.max_freq_spin.maximum():
+            return shown
+        if self._desired_max_freq > shown:
+            return self._desired_max_freq
+        return open_ended_max(shown)
+
     def _read_options_from_widgets(self) -> DownloadOptions:
         is_static_study = (
             self._selected_target is not None
@@ -1405,7 +1417,7 @@ class ImporterDialog(QDialog):
             manual_type=int(self.manual_type_combo.currentData() or DOWNLOAD_TYPE_FULL),
             order=int(self.order_combo.currentData() or 3),
             min_frequency=self.min_freq_spin.value(),
-            max_frequency=self.max_freq_spin.value(),
+            max_frequency=self._chosen_max_freq(),
             frequency_source=None if is_static_study else self.freq_source_combo.currentData(),
             occurrence_op=str(self.occ_op_combo.currentData() or "gte"),
             occurrence_threshold=self.occ_threshold_spin.value(),
@@ -1953,6 +1965,7 @@ class ImporterDialog(QDialog):
                 self.max_freq_spin.setRange(1, MAX_GLOBAL_FREQ)
                 self.min_freq_spin.setValue(DEFAULT_GLOBAL_MIN_FREQ)
                 self.max_freq_spin.setValue(DEFAULT_GLOBAL_MAX_FREQ)
+                self._desired_max_freq = DEFAULT_GLOBAL_MAX_FREQ
             elif self._selected_target is not None:
                 use_unbounded = (
                     self._selected_target.media_list_status is not None
@@ -1964,6 +1977,7 @@ class ImporterDialog(QDialog):
                 self.max_freq_spin.setRange(0, max_val)
                 self.min_freq_spin.setValue(0)
                 self.max_freq_spin.setValue(min(max_val, DEFAULT_MAX_DECK_RANGE))
+                self._desired_max_freq = DEFAULT_MAX_DECK_RANGE
         finally:
             self._updating_controls = False
         self._sync_strategy_visibility()
@@ -2472,6 +2486,37 @@ class ImporterDialog(QDialog):
         exec_fn()
         return choice[0]
 
+    def _uses_custom_notetype(self) -> bool:
+        return self._selected_notetype_id is not None and field_map_has_word(self._selected_field_map)
+
+    def _confirm_existing_destination(self) -> bool:
+        """Asks before importing into an unlinked deck that already has cards, such as a combined list's."""
+        target = self._selected_target
+        # Custom note type imports already skip words that are in the deck.
+        if target is None or self.on_count_destination is None or self._uses_custom_notetype():
+            return True
+        linkable = self._is_target_linkable()
+        name, count = self.on_count_destination(
+            self._desired_deck_name(),
+            self._effective_parent_deck(),
+            jiten_deck_id=target.deck_id if linkable else 0,
+            study_deck_id=int(target.study_deck_id or 0) if not linkable else 0,
+        )
+        if count <= 0:
+            return True
+        noun = "card" if count == 1 else "cards"
+        yes_btn = _enum(QMessageBox, "StandardButton", "Yes")
+        no_btn = _enum(QMessageBox, "StandardButton", "No")
+        answer = QMessageBox.question(
+            self,
+            "Deck already has cards",
+            f'"{name}" already has {count:,} {noun} in Anki.\n\n'
+            "Words that are already there will be added again as duplicates. Import anyway?",
+            yes_btn | no_btn,
+            no_btn,
+        )
+        return answer == yes_btn
+
     def _import_clicked(self) -> None:
         if self._busy_import or self._selected_target is None:
             return
@@ -2483,6 +2528,8 @@ class ImporterDialog(QDialog):
             if action == "update" and self.on_open_update is not None:
                 self.on_open_update(existing_link, self._selected_target)
                 return
+        elif not self._confirm_existing_destination():
+            return
         self._options = self._read_options_from_widgets()
         try:
             payload = build_download_payload(
@@ -2541,7 +2588,7 @@ class ImporterDialog(QDialog):
         list_status = self._selected_target.media_list_status
         linkable = self._is_target_linkable()
         nt_kwargs: dict[str, Any] = {}
-        if self._selected_notetype_id is not None and field_map_has_word(self._selected_field_map):
+        if self._uses_custom_notetype():
             nt_kwargs = {
                 "target_notetype_id": self._selected_notetype_id,
                 "custom_field_map": dict(self._selected_field_map),

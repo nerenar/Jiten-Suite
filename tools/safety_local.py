@@ -106,8 +106,8 @@ FIELD_CASES = [
     ("katakana word", "パーティー", "ぱーてぃー", "パーティー", "ぱーてぃー"),
     ("two words", "食べる、食う", "たべる、くう", None, None),
     ("cloze", "{{c1::食べる}}", "たべる", None, None),
-    ("reading in parentheses", "食べる (たべる)", "", None, None),
-    ("する in parentheses", "勉強(する)", "べんきょう", None, None),
+    ("reading in parentheses", "食べる (たべる)", "", "食べる", "たべる"),
+    ("する in parentheses", "勉強(する)", "べんきょう", "勉強", "べんきょう"),
     ("quoted", "「食べる」", "たべる", None, None),
     ("Migaku pitch suffix", "食べる[たべる;h,2]", "食べる[たべる;h,2]", "食べる", "たべる"),
     ("Migaku inline", "食[た]べる;h", "食[た]べる;h", "食べる", "たべる"),
@@ -610,7 +610,7 @@ def _wizard_payload(fx: AnkiFixture, cid: int, word: str, reading: str) -> dict:
     """What the site's AnkiConnect import sends for a card: review times to the millisecond, as
     JavaScript's toISOString writes them, with no same-second handling."""
     from jiten_suite.sync import mapping
-    card = collect._load_cards(fx.col, [cid])[0]
+    card = collect._load_cards_with_did(fx.col, [cid])[0][0]
     rows = collect._load_revlog(fx.col, [cid]).get(cid, [])
     today, day_start = collect.anki_day(fx.col)
     payload = mapping.build_payload(card, word, reading, rows, None, today, day_start)

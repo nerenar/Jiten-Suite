@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+- Deck updates now place newly added words in Jiten's order (leaving your next 50 new words in place) unless you've reordered the deck yourself.
+- Batch linked deck lookups to send fewer requests to Jiten and speed up Coverage and background update checks.
+- Fix deck updates missing new words when a deck imported with the full range later grew on Jiten.
+- Small performance improvements.
+- Various reliability and bug fixes.
+
 ## 1.0.2
 
 - Add an option in Deck Tools to automatically suspend duplicate new cards in other Jiten-connected decks when reviewing or syncing reviews from other devices.

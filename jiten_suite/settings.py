@@ -169,6 +169,11 @@ def normalize_pinned_ids(value: object) -> list[int]:
     return result
 
 
+def open_ended_max(deck_size: int) -> int:
+    """The limit to save for a range that reaches the end of a deck, leaving room for words added later."""
+    return DEFAULT_MAX_DECK_RANGE if deck_size <= DEFAULT_MAX_DECK_RANGE else MAX_GLOBAL_FREQ
+
+
 def normalize_parent_deck(value: object) -> str:
     """Normalizes an optional Anki parent deck path (strips outer colons and whitespace)."""
     raw = str(value or "").strip()

@@ -38,11 +38,11 @@ class CountingClient(JitenClient):
     calls: Counter = Counter()
     bytes_out: list = []
 
-    def _request(self, method, path, body=None, timeout=None):
+    def _request(self, method, path, body=None, *args, **kwargs):
         CountingClient.calls[path.rsplit("/", 1)[-1]] += 1
         if body is not None:
             CountingClient.bytes_out.append(len(json.dumps(body, ensure_ascii=False).encode()))
-        return super()._request(method, path, body, timeout)
+        return super()._request(method, path, body, *args, **kwargs)
 
 
 class TimedExecutor:
@@ -124,7 +124,7 @@ def main() -> None:
             mid=model["id"], name="JP Vocab", word_field="Word", reading_field="Reading",
             template_ord=0, template_name="Recognition")})])
     executor = TimedExecutor(col)
-    results = []
+    results, failed = [], []
     runner = SyncRunner(executor, SnapshotStore(os.path.join(tmp, "state.sqlite")), lambda: settings, lambda: "S",
                         results.append,
                         lambda base, key: CountingClient(base, key, min_interval=sync_module.REQUEST_INTERVAL))
@@ -143,6 +143,8 @@ def main() -> None:
         print(f"  requests: {dict(CountingClient.calls) or 'none'}; largest {biggest:.2f} MB")
         print(f"  sent {r.cards_sent:,}, Jiten {r.imported:,} new / {r.updated:,} updated / {r.review_logs:,} reviews; "
               f"shared {r.shared_cards}, not sent {dict(r.not_sent)}, unmatched {len(r.unmatched_words)}")
+        if not r.ok:
+            failed.append(label)
         return r
 
     run("First sync")
@@ -157,6 +159,8 @@ def main() -> None:
     run("Incremental sync after 200 reviews")
     print(f"\npeak memory of this process: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.0f} MB")
     col.close()
+    if failed:
+        sys.exit(f"FAILED: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

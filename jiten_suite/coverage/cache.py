@@ -329,7 +329,7 @@ class ProfileCache:
             for d in decks:
                 did = str(d.deck_id)
                 base_decks[did] = prev_deck_totals.get(did, d.total_coverage)
-            base_known = prev_known_total
+            base_known = prev_known_total if self._known_total_is_recent(day) else None
             if base_known is None and known_words is not None:
                 base_known = known_words.total_known
             self.history[day] = DaySnapshot(date=day, known_total=base_known, decks=base_decks)
@@ -358,6 +358,11 @@ class ProfileCache:
         ]
         for key in stale:
             del self.history[key]
+
+    def _known_total_is_recent(self, today: str) -> bool:
+        """False when the saved known total is too old to be the baseline for today's change."""
+        today_date, fetched_day = _parse_day(today), _parse_day(self.known_fetched_at[:10])
+        return today_date is None or fetched_day is None or (today_date - fetched_day).days <= 2
 
     def _existing_deck_totals(self, today: str | None = None) -> dict[str, float]:
         today_date = _parse_day(today) if today else None

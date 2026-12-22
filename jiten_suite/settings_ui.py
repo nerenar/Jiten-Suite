@@ -1839,7 +1839,11 @@ class SettingsDialog(QDialog):
                 self._refresh_decks()
 
     def sync_external_state(self, settings: Settings) -> None:
-        """Keeps state fresh when modified outside Settings (pins, collapse, sort, width, prefs)."""
+        """Keeps state fresh when modified outside Settings (pins, collapse, sort, width, prefs).
+
+        Coverage changes land here too, so the update checkbox and rank choices are only replaced when their
+        saved value changed. Otherwise unsaved edits would be lost.
+        """
         self.settings.coverage.collapsed = settings.coverage.collapsed
         self.settings.coverage.pinned_deck_ids = list(settings.coverage.pinned_deck_ids)
         self.settings.coverage.sort_by = settings.coverage.sort_by
@@ -1859,7 +1863,9 @@ class SettingsDialog(QDialog):
             str(k): dict(v) for k, v in (getattr(settings.importer, "custom_note_type_maps", None) or {}).items()
         }
         self.settings.importer.custom_note_type_maps = nt_maps
-        if self.imp_remove_unstudied_check.isChecked() != remove_new:
+        imp_saved = self._saved_config.get("importer")
+        remove_changed = not isinstance(imp_saved, dict) or imp_saved.get("remove_removed_new_cards") != remove_new
+        if remove_changed and self.imp_remove_unstudied_check.isChecked() != remove_new:
             self.imp_remove_unstudied_check.blockSignals(True)
             self.imp_remove_unstudied_check.setChecked(remove_new)
             self.imp_remove_unstudied_check.blockSignals(False)
@@ -1871,7 +1877,6 @@ class SettingsDialog(QDialog):
             cov_saved["sort_by"] = settings.coverage.sort_by
             cov_saved["sort_order"] = settings.coverage.effective_sort_order
             cov_saved["width"] = settings.coverage.width
-        imp_saved = self._saved_config.get("importer")
         if isinstance(imp_saved, dict):
             imp_saved["download_prefs"] = prefs_dict
             imp_saved["remove_removed_new_cards"] = remove_new
@@ -1882,16 +1887,20 @@ class SettingsDialog(QDialog):
         self.settings.card_info.hidden_frequency_list_ids = list(ci_ext.hidden_frequency_list_ids)
         self.settings.card_info.hidden_rank_media_types = list(ci_ext.hidden_rank_media_types)
         self.settings.card_info.rank_order = list(ci_ext.rank_order)
-        self._ci_show_overall = ci_ext.show_overall_rank
-        self._ci_hidden_list_ids = set(ci_ext.hidden_frequency_list_ids)
-        self._ci_hidden_media_types = set(ci_ext.hidden_rank_media_types)
-        self._ci_rank_order = list(ci_ext.rank_order)
+        ranks = {
+            "show_overall_rank": ci_ext.show_overall_rank,
+            "hidden_frequency_list_ids": normalize_hidden_list_ids(ci_ext.hidden_frequency_list_ids),
+            "hidden_rank_media_types": normalize_sentence_media_types(ci_ext.hidden_rank_media_types),
+            "rank_order": normalize_rank_order(ci_ext.rank_order),
+        }
         ci_saved = self._saved_config.get("card_info")
+        if not isinstance(ci_saved, dict) or any(ci_saved.get(key) != value for key, value in ranks.items()):
+            self._ci_show_overall = ranks["show_overall_rank"]
+            self._ci_hidden_list_ids = set(ranks["hidden_frequency_list_ids"])
+            self._ci_hidden_media_types = set(ranks["hidden_rank_media_types"])
+            self._ci_rank_order = list(ranks["rank_order"])
         if isinstance(ci_saved, dict):
-            ci_saved["show_overall_rank"] = ci_ext.show_overall_rank
-            ci_saved["hidden_frequency_list_ids"] = list(ci_ext.hidden_frequency_list_ids)
-            ci_saved["hidden_rank_media_types"] = list(ci_ext.hidden_rank_media_types)
-            ci_saved["rank_order"] = list(ci_ext.rank_order)
+            ci_saved.update(ranks)
 
     def reload_decks(self, decks: list[DeckSync]) -> None:
         """Updates the deck list when Deck Importer or auto-pruning changes decks while Settings is open."""

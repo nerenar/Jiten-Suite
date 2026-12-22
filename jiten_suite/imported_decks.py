@@ -12,7 +12,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable
 
 from .anki_helpers import profile_slug as _profile_slug, safe_deck_and_child_ids
+from .client import DOWNLOAD_TYPE_TOP_CHRONOLOGICAL, DOWNLOAD_TYPE_TOP_DECK_FREQ
 from .covers import write_atomic
+from .settings import open_ended_max
 
 
 def _opt_nonneg_int(value: object) -> int | None:
@@ -28,6 +30,18 @@ def _opt_nonneg_int(value: object) -> int | None:
 def _nonneg_int(value: object) -> int:
     parsed = _opt_nonneg_int(value)
     return parsed if parsed is not None else 0
+
+
+def _repair_capped_range(payload: dict[str, Any], unique_word_count: int) -> None:
+    """Raises a saved range that ends exactly at the deck's size.
+
+    Up to 1.0.2, imports saved the deck's size at the time as the limit, so updates missed words added later.
+    Any other limit was chosen by the user and stays as it is.
+    """
+    if payload.get("downloadType") not in (DOWNLOAD_TYPE_TOP_DECK_FREQ, DOWNLOAD_TYPE_TOP_CHRONOLOGICAL):
+        return
+    if unique_word_count > 0 and payload.get("maxFrequency") == unique_word_count:
+        payload["maxFrequency"] = open_ended_max(unique_word_count)
 
 
 def _clean_int_list(value: object) -> list[int]:
@@ -350,6 +364,8 @@ class ImportedDeckLink:
             parent_id = None
         raw_payload = data.get("download_payload")
         payload = dict(raw_payload) if isinstance(raw_payload, dict) and raw_payload else None
+        if payload is not None:
+            _repair_capped_range(payload, _nonneg_int(data.get("jiten_unique_word_count")))
         raw_target_mid = data.get("target_notetype_id")
         try:
             target_mid = int(raw_target_mid) if raw_target_mid is not None else None
@@ -679,6 +695,10 @@ class ImportedDeckStore:
         if not existing_item.is_study_deck and not target.is_study_deck:
             return existing_item.jiten_deck_id == target.jiten_deck_id
         return False
+
+    def replaced_by(self, profile_name: str, link: ImportedDeckLink) -> ImportedDeckLink | None:
+        """The saved link that recording this one would replace."""
+        return next((item for item in self.load(profile_name) if self._matches_link(item, link)), None)
 
     @_locked
     def record(self, profile_name: str, link: ImportedDeckLink) -> list[ImportedDeckLink]:

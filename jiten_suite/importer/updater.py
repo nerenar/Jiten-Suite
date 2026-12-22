@@ -26,7 +26,7 @@ from ..client import (
     ORDER_RANDOM,
 )
 from ..imported_decks import ImportedDeckLink, merge_imported_note_tracking
-from ..settings import NoteTypeMapping, Settings, normalize_parent_deck
+from ..settings import NoteTypeMapping, Settings
 from .field_map import (
     clean_field_map_for_notetype,
     field_map_has_word,
@@ -34,9 +34,11 @@ from .field_map import (
     validate_saved_field_map,
 )
 from .importer import (
+    IMPORT_UNDO_NAME,
     ImportResult,
     ImportValidationError,
     _clean_deck_segment,
+    _destination_deck_name,
     query_new_card_note_order,
     remove_temp_file,
     validate_apkg_bytes,
@@ -56,9 +58,10 @@ _USER_ENRICHED_FIELDS = frozenset(
 )
 
 
-# Updates never move the next new cards in a deck. One may already be studied on another device, and
-# moving it before that review syncs would reset it to New.
-PROTECTED_UPCOMING_CARDS = 50
+# Updates never move the cards of the next new notes in a deck. One may already be studied on another
+# device, and moving it before that review syncs would reset it to New. Notes are counted rather than
+# cards because Anki can bury siblings, showing only one card per note a day.
+PROTECTED_UPCOMING_NOTES = 50
 
 
 def _is_kana_only(text: str) -> bool:
@@ -507,16 +510,18 @@ def _shows_lowest_positions_first(col: Any, deck_id: int) -> bool:
 def _last_protected_card(col: Any, deck_id: int, added_note_ids: list[int]) -> tuple[int, int] | None:
     """(position, card ID) of the last upcoming card that must stay put. Skips suspended and buried cards."""
     added = set(added_note_ids)
-    upcoming = [
-        (due, cid)
-        for nid, due, cid in col.db.all(
-            "select nid, due, id from cards where did = ? and type = 0 and queue = 0 order by due, id limit ?",
-            int(deck_id),
-            PROTECTED_UPCOMING_CARDS + len(added),
-        )
-        if nid not in added
-    ][:PROTECTED_UPCOMING_CARDS]
-    return upcoming[-1] if upcoming else None
+    upcoming: set[int] = set()
+    last = None
+    for nid, due, cid in col.db.all(
+        "select nid, due, id from cards where did = ? and type = 0 and queue = 0 order by due, id", int(deck_id)
+    ):
+        if nid in added:
+            continue
+        if nid not in upcoming and len(upcoming) >= PROTECTED_UPCOMING_NOTES:
+            break
+        upcoming.add(nid)
+        last = (due, cid)
+    return last
 
 
 def _jiten_note_order(current: list[int], ranks: dict[int, int], added: list[int]) -> list[int]:
@@ -863,6 +868,7 @@ def apply_deck_update(
     plan: DeckUpdatePlan,
     *,
     remove_unstudied: bool = True,
+    undo_name: str = "Jiten: Update deck",
 ) -> DeckUpdateResult:
     """Applies a DeckUpdatePlan inside a single Anki undo entry. Must run inside QueryOp."""
     if not plan.to_add and (not remove_unstudied or not plan.to_remove):
@@ -920,7 +926,7 @@ def apply_deck_update(
             else:
                 skipped_remove += 1
 
-    undo_pos = col.add_custom_undo_entry("Jiten: Update deck") if hasattr(col, "add_custom_undo_entry") else None
+    undo_pos = col.add_custom_undo_entry(undo_name) if hasattr(col, "add_custom_undo_entry") else None
     added_note_ids: list[int] = []
     added_word_keys: list[str] = []
     added_note_hashes: dict[int, str] = {}
@@ -1089,28 +1095,33 @@ def import_custom_notes_into_collection(
             "Click Map fields to update the mapping before importing."
         )
 
-    leaf = _clean_deck_segment(target_deck_name) or "Jiten Deck"
-    parent = normalize_parent_deck(parent_deck)
-    if parent and leaf.lower() != parent.lower() and not leaf.lower().startswith(parent.lower() + "::"):
-        full_name = f"{parent}::{leaf}"
-    else:
-        full_name = leaf
+    full_name = _destination_deck_name(_clean_deck_segment(target_deck_name) or "Jiten Deck", parent_deck)
 
     existing_id = col.decks.id_for_name(full_name) if hasattr(col.decks, "id_for_name") else None
     deck_is_new = existing_id is None
-    deck_id = int(col.decks.id(full_name))
-    live_deck = col.decks.get(deck_id, default=False)
-    live_name = str(live_deck.get("name") or full_name) if isinstance(live_deck, dict) else full_name
-
-    temp_link = ImportedDeckLink(
-        anki_deck_id=deck_id,
-        jiten_deck_id=0,
-        anki_deck_name=live_name,
-        target_notetype_id=int(target_notetype_id),
-        field_map=cleaned_map,
+    # Creating the deck is its own undo step, so merge it with the notes.
+    undo_pos = (
+        col.add_custom_undo_entry(IMPORT_UNDO_NAME)
+        if deck_is_new and hasattr(col, "add_custom_undo_entry")
+        else None
     )
-    plan = plan_deck_update(col, temp_link, incoming, settings=settings)
-    update_result = apply_deck_update(col, plan, remove_unstudied=False)
+    try:
+        deck_id = int(col.decks.id(full_name))
+        live_deck = col.decks.get(deck_id, default=False)
+        live_name = str(live_deck.get("name") or full_name) if isinstance(live_deck, dict) else full_name
+
+        temp_link = ImportedDeckLink(
+            anki_deck_id=deck_id,
+            jiten_deck_id=0,
+            anki_deck_name=live_name,
+            target_notetype_id=int(target_notetype_id),
+            field_map=cleaned_map,
+        )
+        plan = plan_deck_update(col, temp_link, incoming, settings=settings)
+        update_result = apply_deck_update(col, plan, remove_unstudied=False, undo_name=IMPORT_UNDO_NAME)
+    finally:
+        if undo_pos is not None and hasattr(col, "merge_undo_entries"):
+            col.merge_undo_entries(undo_pos)
     return ImportResult(
         added=len(update_result.added_note_ids),
         updated=0,
