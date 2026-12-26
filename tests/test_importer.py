@@ -822,6 +822,41 @@ class MediaClientTests(unittest.TestCase):
             avail_after, _, _ = ctrl._list_anki_decks(100)
             self.assertEqual([did for did, _ in avail_after], [30, 10, 20])
 
+    def test_episode_study_decks_use_the_parent_title_and_cover(self) -> None:
+        from jiten_suite.importer.ui import best_matching_deck_index
+
+        client = JitenClient("http://localhost:5000", "ak_test")
+        base = {"deckType": 0, "mediaType": 1, "title": "Episode 1", "name": "Episode 1", "totalWords": 200}
+        payload = [
+            {**base, "userStudyDeckId": 1, "deckId": 101, "parentDeckId": 100, "coverName": "nocover.jpg",
+             "parentTitle": "葬送のフリーレン", "parentRomajiTitle": "Sousou no Frieren",
+             "parentEnglishTitle": "Frieren: Beyond Journey's End", "parentCoverName": "https://cdn.jiten.moe/100/cover.jpg"},
+            {**base, "userStudyDeckId": 2, "deckId": 201, "parentDeckId": 200, "parentTitle": "日常"},
+            {**base, "userStudyDeckId": 3, "deckId": 301},
+        ]
+
+        def ids(title_filter: str = "") -> list[int]:
+            response = _FakeResponse(json.dumps(payload).encode("utf-8"))
+            with patch("jiten_suite.client._OPENER.open", return_value=response):
+                page = client.study_decks(title_filter=title_filter)
+            self.decks = page.decks
+            return [d.study_deck_id for d in page.decks]
+
+        for text in ("frieren", "フリーレン", "Frieren Episode 1", "frieren - episode 1"):
+            self.assertEqual(ids(text), [1], text)
+        self.assertEqual(ids("episode 1"), [1, 2, 3])
+        frieren, nichijou, plain = self.decks
+        self.assertEqual(frieren.cover_name, "https://cdn.jiten.moe/100/cover.jpg")
+        self.assertEqual(frieren.parent_deck_id, 100)
+        self.assertEqual(frieren.title_for("english"), "Episode 1")
+        self.assertEqual(frieren.full_title_for("english"), "Frieren: Beyond Journey's End - Episode 1")
+        self.assertEqual(nichijou.full_title_for("english"), "日常 - Episode 1")
+        self.assertEqual(plain.full_title_for("english"), "Episode 1")
+
+        # Another show's episode isn't suggested as the match.
+        decks = [(1, "Core"), (2, "Jiten::日常 - Episode 1"), (3, "Jiten::Frieren: Beyond Journey's End - Episode 1")]
+        self.assertEqual(best_matching_deck_index(decks, frieren, frieren, frieren.full_title_for("english")), 2)
+
     def test_study_decks_client_and_filter(self) -> None:
         client = JitenClient("http://localhost:5000", "ak_test")
         payload = [

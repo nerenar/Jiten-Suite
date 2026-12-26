@@ -24,7 +24,14 @@ from aqt.qt import (
 
 from ..client import DOWNLOAD_TYPE_FULL, ORDER_IMPORT_ORDER, DownloadOptions, build_download_payload
 from ..imported_decks import ImportedDeckLink
-from ..qt_helpers import fit_dialog_height, qt_enum as _enum, wrap_label
+from ..qt_helpers import (
+    fit_dialog_height,
+    hide_unless,
+    limit_list_height,
+    qt_enum as _enum,
+    set_wrapped_policy,
+    wrap_label,
+)
 from ..settings import DEFAULT_ORDER, DownloadPreferences
 from .field_map import (
     field_map_has_word,
@@ -41,6 +48,7 @@ _POL_EXPANDING = _enum(QSizePolicy, "Policy", "Expanding")
 _POL_FIXED = _enum(QSizePolicy, "Policy", "Fixed")
 _POL_PREFERRED = _enum(QSizePolicy, "Policy", "Preferred")
 _POL_MAXIMUM = _enum(QSizePolicy, "Policy", "Maximum")
+_POL_MINIMUM = _enum(QSizePolicy, "Policy", "Minimum")
 _ALIGN_LEFT = _enum(Qt, "AlignmentFlag", "AlignLeft")
 _ALIGN_TOP = _enum(Qt, "AlignmentFlag", "AlignTop")
 _ITEM_IS_CHECKABLE = _enum(Qt, "ItemFlag", "ItemIsUserCheckable")
@@ -77,11 +85,12 @@ class _PreviewBox(QPlainTextEdit):
         return QSize(base.width(), self._preferred_height)
 
 
-def _wrap(text: str) -> QLabel:
+def _wrap(text: str, *, can_grow: bool = False) -> QLabel:
+    """A wrapped label. Text that may need several lines must be able to grow, or its last lines are cut off."""
     label = wrap_label(text)
     label.setTextFormat(_PLAIN_TEXT)
     label.setAlignment(_ALIGN_LEFT | _ALIGN_TOP)
-    label.setSizePolicy(_POL_EXPANDING, _POL_MAXIMUM)
+    set_wrapped_policy(label, _POL_EXPANDING, _POL_MINIMUM if can_grow else _POL_MAXIMUM)
     return label
 
 
@@ -256,7 +265,7 @@ class DeckUpdateDialog(QDialog):
         preset_layout.addWidget(preset_label)
         preset_layout.addWidget(self.preset_combo, 1)
         preset_layout.addWidget(self.check_btn)
-        self._preset_row.setVisible(not link.has_saved_options)
+        hide_unless(self._preset_row, not link.has_saved_options)
         layout.addWidget(self._preset_row)
 
         if not link.has_saved_options:
@@ -272,8 +281,7 @@ class DeckUpdateDialog(QDialog):
         nt_line.setContentsMargins(0, 0, 0, 0)
         nt_line.setSpacing(8)
         nt_line.addWidget(QLabel("Note type:"))
-        self.notetype_combo = QComboBox()
-        self.notetype_combo.setMaxVisibleItems(20)
+        self.notetype_combo = limit_list_height(QComboBox())
         self.notetype_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         self.notetype_combo.setMinimumWidth(160)
         self.notetype_combo.setMaximumWidth(280)
@@ -301,12 +309,13 @@ class DeckUpdateDialog(QDialog):
         self.notetype_hint = _wrap("")
         self.notetype_hint.setStyleSheet("color: palette(placeholder-text);")
         nt_outer.addWidget(self.notetype_hint)
-        self._notetype_row.setVisible(bool(self._on_set_notetype is not None and custom_notetypes_shown > 0))
+        hide_unless(self._notetype_row, self._on_set_notetype is not None and custom_notetypes_shown > 0)
         self._sync_notetype_controls()
         layout.addWidget(self._notetype_row)
 
         self.status_label = _wrap(
-            "Checking Jiten for updates…" if link.has_saved_options else "Click Check for updates to preview changes."
+            "Checking Jiten for updates…" if link.has_saved_options else "Click Check for updates to preview changes.",
+            can_grow=True,
         )
         layout.addWidget(self.status_label)
 
@@ -328,7 +337,7 @@ class DeckUpdateDialog(QDialog):
         self.ignore_check = QCheckBox("Ignore updates for this deck")
         self.ignore_check.setToolTip("Saved immediately.")
         self.ignore_check.setChecked(bool(link.ignore_updates))
-        self.ignore_check.setVisible(link.has_saved_options)
+        hide_unless(self.ignore_check, link.has_saved_options)
         self.ignore_check.toggled.connect(self._on_ignore_toggled)
         layout.addWidget(self.ignore_check)
 
@@ -336,7 +345,7 @@ class DeckUpdateDialog(QDialog):
         btn_row.setSpacing(8)
         self.skip_btn = QPushButton("Skip this update")
         self.skip_btn.setToolTip("Dismiss this update notice until Jiten adds more changes to this deck.")
-        self.skip_btn.setVisible(bool(self._has_update_badge and not link.ignore_updates))
+        hide_unless(self.skip_btn, self._has_update_badge and not link.ignore_updates)
         self.skip_btn.clicked.connect(self._on_skip_clicked)
         btn_row.addWidget(self.skip_btn)
 
@@ -347,7 +356,7 @@ class DeckUpdateDialog(QDialog):
 
         self.unlink_btn = QPushButton("Unlink…")
         self.unlink_btn.setToolTip("Unlink this deck from Jiten. Your Anki cards won't be deleted.")
-        self.unlink_btn.setVisible(self._on_unlink is not None)
+        hide_unless(self.unlink_btn, self._on_unlink is not None)
         self.unlink_btn.clicked.connect(self._on_unlink_clicked)
         btn_row.addWidget(self.unlink_btn)
         btn_row.addStretch(1)
@@ -696,7 +705,8 @@ class DeckUpdateDialog(QDialog):
             _wrap(
                 f'Unlink "{deck_name}" from Jiten?\n\n'
                 f"{detail}"
-                "Your Anki deck and cards will not be deleted."
+                "Your Anki deck and cards will not be deleted.",
+                can_grow=True,
             )
         )
         c_btns = QHBoxLayout()
@@ -830,7 +840,7 @@ class UpdateAllDecksDialog(QDialog):
         heading.setFont(hfont)
         layout.addWidget(heading)
 
-        self.status_label = _wrap("Checking linked decks on Jiten…")
+        self.status_label = _wrap("Checking linked decks on Jiten…", can_grow=True)
         layout.addWidget(self.status_label)
 
         self.list_widget = QListWidget()

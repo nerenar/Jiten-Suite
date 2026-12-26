@@ -16,6 +16,7 @@ from ..client import (
     MediaDeck,
     address_problem,
     fetch_media_decks_batch,
+    join_titles,
     resolve_cover_url,
 )
 from ..covers import CoverCache
@@ -43,29 +44,17 @@ MAX_IN_ANKI_FETCH = 50
 MAX_IN_ANKI_SENTENCE_FETCH = 15
 
 
-def _prefix_title(parent_title: str, sub_title: str) -> str:
-    p = (parent_title or "").strip()
-    s = (sub_title or "").strip()
-    if not p:
-        return s
-    if not s:
-        return p
-    if s.lower().startswith(p.lower()):
-        return s
-    return f"{p} - {s}"
-
-
 def merge_parent_into_subdeck(main_deck: MediaDeck, parent_deck: MediaDeck | None) -> MediaDeck:
     """Combines parent media titles and cover into a subdeck so it reads clearly in 'In Anki'."""
     if parent_deck is None:
         return main_deck
-    orig = _prefix_title(parent_deck.original_title, main_deck.original_title)
+    orig = join_titles(parent_deck.original_title, main_deck.original_title)
     romaji_base = parent_deck.romaji_title or parent_deck.original_title
     romaji_sub = main_deck.romaji_title or main_deck.original_title
-    romaji = _prefix_title(romaji_base, romaji_sub)
+    romaji = join_titles(romaji_base, romaji_sub)
     eng_base = parent_deck.english_title or parent_deck.romaji_title or parent_deck.original_title
     eng_sub = main_deck.english_title or main_deck.romaji_title or main_deck.original_title
-    english = _prefix_title(eng_base, eng_sub)
+    english = join_titles(eng_base, eng_sub)
     cover = main_deck.cover_name
     if not cover or cover == "nocover.jpg":
         cover = parent_deck.cover_name

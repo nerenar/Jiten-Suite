@@ -28,8 +28,6 @@ from ..client import (
 from ..imported_decks import ImportedDeckLink, merge_imported_note_tracking
 from ..settings import NoteTypeMapping, Settings
 from .field_map import (
-    clean_field_map_for_notetype,
-    field_map_has_word,
     sync_fields_from_field_map,
     validate_saved_field_map,
 )
@@ -874,6 +872,8 @@ def apply_deck_update(
     if not plan.to_add and (not remove_unstudied or not plan.to_remove):
         return DeckUpdateResult()
 
+    if plan.to_add and not col.decks.get(int(plan.anki_deck_id), default=False):
+        raise RuntimeError("This deck is no longer in Anki.")  # Anki would put the new cards in Default.
     if plan.to_add and plan.missing_custom_notetype:
         raise RuntimeError(
             "Your selected custom note type or mapped fields are no longer available in Anki. "

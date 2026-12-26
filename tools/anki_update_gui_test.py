@@ -181,7 +181,11 @@ def phase_updates():
         old, new = before[0], after[0]
         check("Update: every new word is added", new[1][1] == old[1][1] + expected, f"{old[1][1]} -> {new[1][1]}")
         check("Update: next 50 new cards stay put", front_kept(old, new, 1))
-        check("Update: new words follow Jiten's order", new[1][0][:len(old[1][0])] != old[1][0])
+        in_front = new[1][0][:len(old[1][0])]
+        if before[1][1].expected_new_order:
+            check("Update: new words follow Jiten's order", in_front != old[1][0])
+        else:  # Imported before 1.0.2, so the add-on can't tell whether the user reordered the deck.
+            check("Update: deck without a saved order keeps its order, new words go last", in_front == old[1][0])
         check("Update: other decks are untouched", new[2] == old[2] and new[3] == old[3])
         check("Update: link saves the new count", after[1][1].jiten_unique_word_count == NEW_COUNT + 1)
         undo_redo("Update", before, after, update_all)
@@ -258,8 +262,9 @@ def phase_old():
 
 
 def start():
-    host = updater().host
-    host.notify = capture(host.notify)
+    if PHASE != "old":
+        host = updater().host
+        host.notify = capture(host.notify)
     {"updates": phase_updates, "auto": phase_auto, "damaged": phase_damaged, "old": phase_old}[PHASE]()
 
 
@@ -397,7 +402,7 @@ def prepare(work: str, package: str, proxy: JitenProxy) -> tuple[str, int]:
     from anki.collection import Collection
     from jiten_suite.client import (DOWNLOAD_TYPE_TOP_DECK_FREQ, ORDER_DECK_FREQ, DownloadOptions, JitenClient,
                                     build_download_payload)
-    from jiten_suite.importer.importer import import_apkg_into_collection, query_new_card_note_order
+    from jiten_suite.importer import importer
     from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
 
     base = os.path.join(work, "base")
@@ -424,14 +429,18 @@ def prepare(work: str, package: str, proxy: JitenProxy) -> tuple[str, int]:
         path = os.path.join(work, f"deck{i}.apkg")
         with open(path, "wb") as f:
             f.write(client.download_deck(i, old))
-        res = import_apkg_into_collection(col, path, target_deck_name=f"Show {i}")
+        res = importer.import_apkg_into_collection(col, path, target_deck_name=f"Show {i}")
         did = res.primary_deck_id
-        store.record("Test", ImportedDeckLink(
+        link = dict(
             anki_deck_id=did, jiten_deck_id=i, anki_deck_name=f"Show {i}", download_payload=new,
             jiten_unique_word_count=OLD_COUNT + i, imported_note_ids=res.added_note_ids,
             imported_word_keys=res.added_word_keys, imported_note_hashes=res.added_note_hashes,
-            imported_note_word_ids=res.added_note_word_ids,
-            expected_new_order=query_new_card_note_order(col, did, res.added_note_ids)))
+            imported_note_word_ids=getattr(res, "added_note_word_ids", None))
+        # Before 1.0.2 links had no saved order, and before 1.0.1 no word IDs.
+        if hasattr(importer, "query_new_card_note_order"):
+            link["expected_new_order"] = importer.query_new_card_note_order(col, did, res.added_note_ids)
+        known = ImportedDeckLink.__dataclass_fields__
+        store.record("Test", ImportedDeckLink(**{key: value for key, value in link.items() if key in known}))
         for nid in res.added_note_ids[:3]:
             card = col.get_card(col.db.scalar("select id from cards where nid=?", nid))
             card.start_timer()

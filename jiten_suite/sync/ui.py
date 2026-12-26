@@ -13,7 +13,6 @@ from aqt.qt import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -31,7 +30,7 @@ from aqt.qt import (
 from . import collect
 from .furigana import furigana_to_reading, word_from_field
 from .preview import Preview
-from ..qt_helpers import qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label as _wrap
+from ..qt_helpers import fit_combo, form_layout, qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label as _wrap
 from ..settings import DeckSync, NoteTypeMapping
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -41,7 +40,6 @@ _BTN_OK = _enum(QDialogButtonBox, "StandardButton", "Ok")
 _BTN_CANCEL = _enum(QDialogButtonBox, "StandardButton", "Cancel")
 _ROLE_ACCEPT = _enum(QDialogButtonBox, "ButtonRole", "AcceptRole")
 _MSG_YES = _enum(QMessageBox, "StandardButton", "Yes")
-_COMBO_FIT = _enum(QComboBox, "SizeAdjustPolicy", "AdjustToMinimumContentsLengthWithIcon")
 _DOWNLOAD_DIR = _enum(QStandardPaths, "StandardLocation", "DownloadLocation")
 
 CHOOSE_FIELD = "(choose field…)"
@@ -76,13 +74,6 @@ def _default_backup_path() -> str:
     if not folder or not os.path.isdir(folder):
         folder = os.path.expanduser("~")
     return os.path.join(folder, f"jiten-backup-{datetime.now():%Y-%m-%d}.json")
-
-
-def _fit_combo(combo: QComboBox) -> QComboBox:
-    combo.setSizeAdjustPolicy(_COMBO_FIT)
-    combo.setMinimumContentsLength(20)
-    combo.setMaxVisibleItems(20)
-    return combo
 
 
 def _guess_template(fronts: dict[int, list[str]], word_field: str) -> int:
@@ -134,8 +125,8 @@ class DeckDialog(QDialog):
         self._rows: list[dict] = []
 
         root = QVBoxLayout(self)
-        form = QFormLayout()
-        self.deck_combo = _fit_combo(QComboBox())
+        form = form_layout()
+        self.deck_combo = fit_combo(QComboBox())
         for d in col.decks.all_names_and_ids(skip_empty_default=True, include_filtered=False):
             if d.id in taken_deck_ids:
                 continue
@@ -223,11 +214,11 @@ class DeckDialog(QDialog):
         header.addWidget(QLabel(_n(count, "card")))
         box_layout.addLayout(header)
 
-        fields_form = QFormLayout()
+        fields_form = form_layout()
 
         # Never silently guess fields: the user picks them explicitly so a wrong field can't slip through.
         word_label = QLabel("Word")
-        word_combo = _fit_combo(QComboBox())
+        word_combo = fit_combo(QComboBox())
         word_combo.addItem(CHOOSE_FIELD, "")
         for index, field_name in enumerate(fields):
             word_combo.addItem(_option_label(field_name, _first_value(samples, index, word_from_field)), field_name)
@@ -236,7 +227,7 @@ class DeckDialog(QDialog):
         fields_form.addRow(word_label, word_combo)
 
         reading_label = QLabel("Reading")
-        reading_combo = _fit_combo(QComboBox())
+        reading_combo = fit_combo(QComboBox())
         reading_combo.setToolTip(
             "Optional. Helps tell apart words that share the same kanji.\n"
             "If furigana is in your Word field (e.g. 食[た]べる),\n"
@@ -259,7 +250,7 @@ class DeckDialog(QDialog):
         parse_check.setChecked(bool(prior.parse_words) if prior else False)
         fields_form.addRow("", parse_check)
 
-        template_combo = _fit_combo(QComboBox(box))
+        template_combo = fit_combo(QComboBox(box))
         template_combo.setToolTip(
             "Only one card per note is synced to Jiten\n"
             "(usually the recognition card)."

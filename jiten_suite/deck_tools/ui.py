@@ -1,4 +1,4 @@
-"""Qt5 and Qt6 compatible dialogs for suspending known cards and reordering by frequency."""
+"""Qt5 and Qt6 compatible dialogs for suspending known cards and reordering new cards."""
 
 from __future__ import annotations
 
@@ -10,23 +10,25 @@ from aqt.qt import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     Qt,
+    QTimer,
     QVBoxLayout,
     QWidget,
 )
 
 from ..client import MEDIA_TYPE_LABELS, CustomFrequencyList
-from ..qt_helpers import qt_enum as _enum, wrap_label
+from ..qt_helpers import fit_combo, form_layout, qt_enum as _enum, set_form_row_visible, wrap_label
 from ..settings import DeckToolsSettings
 from .frequency import RepositionPlan, RepositionResult
+from .sentence_order import SentenceProgress
 from .suspend import (
     CATEGORY_LABELS,
     CATEGORY_ORDER,
@@ -40,6 +42,16 @@ _DELETE_ON_CLOSE = _enum(Qt, "WidgetAttribute", "WA_DeleteOnClose")
 _MSG_YES = _enum(QMessageBox, "StandardButton", "Yes")
 
 MAX_PREVIEW_ROWS = 500
+MAX_PREVIEW_SENTENCE = 40
+SORT_FREQUENCY = "frequency"
+SORT_SENTENCE = "sentence"
+_SORT_HINTS = {
+    SORT_FREQUENCY: "Most common words first. Unmatched cards stay at the end.",
+    SORT_SENTENCE: (
+        "Fewest unknown words first, counting words from earlier cards as known. "
+        "Your sentences are sent to Jiten, so sync your latest reviews there first."
+    ),
+}
 
 
 def _wrap(text: str) -> QLabel:
@@ -123,9 +135,8 @@ class SuspendKnownDialog(QDialog):
         opts_layout = QVBoxLayout(opts_box)
         opts_layout.setSpacing(6)
 
-        form = QFormLayout()
-        self.deck_combo = QComboBox()
-        self.deck_combo.setMaxVisibleItems(20)
+        form = form_layout()
+        self.deck_combo = fit_combo(QComboBox())
         for did, name in self._decks:
             self.deck_combo.addItem(name, did)
         if initial_deck_id is not None:
@@ -139,8 +150,8 @@ class SuspendKnownDialog(QDialog):
         self.subdecks_check = QCheckBox("Include subdecks")
         self.subdecks_check.setChecked(True)
         self.subdecks_check.toggled.connect(self._invalidate_plan)
-        self._update_subdecks_visible()
         opts_layout.addWidget(self.subdecks_check)
+        self._update_subdecks_visible()
 
         opts_layout.addWidget(QLabel("Match these Jiten states:"))
         states_row = QHBoxLayout()
@@ -470,8 +481,25 @@ class SuspendKnownDialog(QDialog):
         self.close()
 
 
+def _duration(seconds: int) -> str:
+    minutes, rest = divmod(seconds, 60)
+    return " ".join(part for part in (f"{minutes} min" if minutes else "", f"{rest} s" if rest else "") if part)
+
+
+def _progress_text(progress: SentenceProgress) -> str:
+    if progress.checked >= progress.total:
+        return "Putting the cards in order…" if progress.total else "Reading the sentences…"
+    text = f"Checked {progress.checked:,} of {progress.total:,} sentences"
+    left = progress.seconds_left()
+    text += f" · about {_duration(left)} left" if left else "…"
+    wait = progress.wait_left()
+    if wait:
+        text += f"\nWaiting {wait} s before the next batch…"
+    return text
+
+
 class ReorderFrequencyDialog(QDialog):
-    """Preview-first dialog to reposition unreviewed New cards by Jiten frequency rank."""
+    """Preview-first dialog to reposition unreviewed New cards by frequency or unknown words."""
 
     def __init__(
         self,
@@ -483,6 +511,11 @@ class ReorderFrequencyDialog(QDialog):
         on_fetch_custom_lists: Callable[[Callable[[bool, Any], None]], None] | None = None,
         on_preview: Callable[[int, bool, str, str, Callable[[bool, Any], None]], None],
         on_apply: Callable[[RepositionPlan], RepositionResult],
+        on_list_fields: Callable[[int, bool], list[str]] | None = None,
+        get_sentence_field: Callable[[int], str] | None = None,
+        on_field_chosen: Callable[[int, str], None] | None = None,
+        on_cancel_preview: Callable[[], None] | None = None,
+        get_progress: Callable[[], SentenceProgress | None] | None = None,
     ):
         super().__init__(parent)
         self._decks = decks
@@ -490,6 +523,15 @@ class ReorderFrequencyDialog(QDialog):
         self._on_fetch_custom_lists = on_fetch_custom_lists
         self._on_preview = on_preview
         self._on_apply = on_apply
+        self._on_list_fields = on_list_fields
+        self._get_sentence_field = get_sentence_field
+        self._on_field_chosen = on_field_chosen
+        self._on_cancel_preview = on_cancel_preview
+        self._get_progress = get_progress
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(250)
+        self._progress_timer.timeout.connect(self._show_progress)
+        self._fields_deck_id: int | None = None
 
         self._plan: RepositionPlan | None = None
         self._loading = False
@@ -497,7 +539,7 @@ class ReorderFrequencyDialog(QDialog):
         self._custom_lists_loaded = False
         self._force_closing = False
 
-        self.setWindowTitle("Reorder new cards by Jiten frequency")
+        self.setWindowTitle("Reorder new cards")
         self.setMinimumWidth(520)
         self.resize(580, 500)
         self.setAttribute(_DELETE_ON_CLOSE, True)
@@ -510,43 +552,55 @@ class ReorderFrequencyDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        root.addWidget(
-            _wrap(
-                "Sort new cards in a deck by Jiten frequency, most common words first. "
-                "Unmatched cards stay at the end."
-            )
-        )
-
-        opts_box = QGroupBox("Deck and frequency list")
+        opts_box = QGroupBox("Deck and order")
         opts_layout = QVBoxLayout(opts_box)
         opts_layout.setSpacing(6)
 
-        form = QFormLayout()
-        self.deck_combo = QComboBox()
-        self.deck_combo.setMaxVisibleItems(20)
+        form = self._form = form_layout()
+        self.deck_combo = fit_combo(QComboBox())
         for did, name in self._decks:
             self.deck_combo.addItem(name, did)
         if initial_deck_id is not None:
             idx = self.deck_combo.findData(int(initial_deck_id))
             if idx >= 0:
                 self.deck_combo.setCurrentIndex(idx)
-        self.deck_combo.currentIndexChanged.connect(self._invalidate_plan)
+        self.deck_combo.currentIndexChanged.connect(self._deck_changed)
         form.addRow("Deck", self.deck_combo)
 
-        self.source_combo = QComboBox()
-        self.source_combo.setMaxVisibleItems(20)
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("Frequency", SORT_FREQUENCY)
+        self.sort_combo.addItem("Fewest unknown words (i+1)", SORT_SENTENCE)
+        self.sort_combo.currentIndexChanged.connect(self._sort_changed)
+        form.addRow("Sort by", self.sort_combo)
+
+        self.source_combo = fit_combo(QComboBox())
         self.source_combo.addItem("Global (all Jiten)", "global")
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
             self.source_combo.addItem(mt_label, f"media:{mt_id}")
         self.source_combo.currentIndexChanged.connect(self._invalidate_plan)
-        form.addRow("Frequency list", self.source_combo)
+        self._source_label = QLabel("Frequency list")
+        form.addRow(self._source_label, self.source_combo)
+
+        self.field_combo = fit_combo(QComboBox())
+        self.field_combo.addItem("Choose a field…", "")
+        self.field_combo.currentIndexChanged.connect(self._field_changed)
+        self._field_label = QLabel("Sentence field")
+        form.addRow(self._field_label, self.field_combo)
         opts_layout.addLayout(form)
+
+        self.sort_hint = _wrap(_SORT_HINTS[SORT_FREQUENCY])
+        opts_layout.addWidget(self.sort_hint)
+        set_form_row_visible(form, self._field_label, self.field_combo, False)
 
         self.subdecks_check = QCheckBox("Include subdecks")
         self.subdecks_check.setChecked(True)
-        self.subdecks_check.toggled.connect(self._invalidate_plan)
-        self._update_subdecks_visible()
+        self.subdecks_check.toggled.connect(self._deck_changed)
         opts_layout.addWidget(self.subdecks_check)
+        self.gather_hint = _wrap(
+            "Anki studies subdecks one at a time unless New card gather order is set to Ascending position in deck options."
+        )
+        opts_layout.addWidget(self.gather_hint)
+        self._update_subdecks_visible()
 
         preview_row = QHBoxLayout()
         self.preview_btn = QPushButton("Preview order")
@@ -561,6 +615,11 @@ class ReorderFrequencyDialog(QDialog):
             "Click Preview order to check how cards will be sorted." if self._decks else "No Anki decks found."
         )
         root.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.hide()
+        root.addWidget(self.progress_bar)
 
         self.preview_list = QListWidget()
         root.addWidget(self.preview_list, 1)
@@ -593,26 +652,83 @@ class ReorderFrequencyDialog(QDialog):
         self._update_subdecks_visible()
         # Refilling the list can change the deck without a signal, so drop the old deck's preview here.
         if self._current_deck_id() != previous_id:
-            self._invalidate_plan()
+            self._deck_changed()
 
     def _current_deck_id(self) -> int | None:
         val = self.deck_combo.currentData()
         return int(val) if val is not None else None
 
     def _update_subdecks_visible(self) -> None:
-        self.subdecks_check.setVisible(_deck_has_subdecks(self._decks, self._current_deck_id()))
+        has_subdecks = _deck_has_subdecks(self._decks, self._current_deck_id())
+        self.subdecks_check.setVisible(has_subdecks)
+        self.gather_hint.setVisible(has_subdecks and self.subdecks_check.isChecked())
+
+    def _sorts_by_sentence(self) -> bool:
+        return self.sort_combo.currentData() == SORT_SENTENCE
+
+    def _can_preview(self) -> bool:
+        return bool(self._decks) and not (self._sorts_by_sentence() and not self.field_combo.currentData())
+
+    def _sort_changed(self, *_args: Any) -> None:
+        by_sentence = self._sorts_by_sentence()
+        set_form_row_visible(self._form, self._source_label, self.source_combo, not by_sentence)
+        set_form_row_visible(self._form, self._field_label, self.field_combo, by_sentence)
+        self.sort_hint.setText(_SORT_HINTS[self.sort_combo.currentData()])
+        self._deck_changed()
+
+    def _deck_changed(self, *_args: Any) -> None:
+        self._refresh_fields()
+        self._invalidate_plan()
+
+    def _refresh_fields(self) -> None:
+        """Lists the deck's fields and selects the one last chosen or certain for this deck, if there is one."""
+        deck_id = self._current_deck_id()
+        if not self._sorts_by_sentence() or self._on_list_fields is None or deck_id is None:
+            return
+        chosen = self.field_combo.currentData() if deck_id == self._fields_deck_id else ""
+        if not chosen and self._get_sentence_field is not None:
+            chosen = self._get_sentence_field(deck_id)
+        self._fields_deck_id = deck_id
+        self.field_combo.blockSignals(True)
+        self.field_combo.clear()
+        self.field_combo.addItem("Choose a field…", "")
+        for name in self._on_list_fields(deck_id, self.subdecks_check.isChecked()):
+            self.field_combo.addItem(name, name)
+        self.field_combo.setCurrentIndex(max(0, self.field_combo.findData(chosen)))
+        self.field_combo.blockSignals(False)
+
+    def _field_changed(self, *_args: Any) -> None:
+        deck_id = self._current_deck_id()
+        if self._on_field_chosen is not None and deck_id is not None:
+            self._on_field_chosen(deck_id, str(self.field_combo.currentData() or ""))
+        self._invalidate_plan()
 
     def _invalidate_plan(self, *_args: Any) -> None:
         self._update_subdecks_visible()
         self._request_gen += 1
-        self._loading = False
-        self.preview_btn.setEnabled(bool(self._decks))
+        if self._loading and self._on_cancel_preview is not None:
+            self._on_cancel_preview()
+        self._set_loading(False)
+        self.preview_btn.setEnabled(self._can_preview())
         self._plan = None
         self.preview_list.clear()
         self.apply_btn.setText("Reorder cards")
         self.apply_btn.setEnabled(False)
-        if self._decks:
+        if self._decks and not self._can_preview():
+            self.status_label.setText("Choose the field that has your sentences.")
+        elif self._decks:
             self.status_label.setText("Options changed. Click Preview order to see the updated order.")
+
+    def account_changed(self) -> None:
+        """Drops the old account's preview and custom lists, and loads the new account's lists."""
+        self.source_combo.blockSignals(True)
+        for idx in reversed(range(self.source_combo.count())):
+            if str(self.source_combo.itemData(idx)).startswith("custom:"):
+                self.source_combo.removeItem(idx)
+        self.source_combo.blockSignals(False)
+        self._custom_lists_loaded = False
+        self._invalidate_plan()
+        self._load_custom_lists()
 
     def _load_custom_lists(self) -> None:
         if self._on_fetch_custom_lists is None or self._custom_lists_loaded:
@@ -641,30 +757,58 @@ class ReorderFrequencyDialog(QDialog):
 
         self._on_fetch_custom_lists(_done)
 
+    def _set_loading(self, loading: bool) -> None:
+        self._loading = loading
+        self.progress_bar.setRange(0, 0)  # Moves by itself until the size is known.
+        self.progress_bar.setVisible(loading)
+        if loading and self._sorts_by_sentence():
+            self._progress_timer.start()
+        else:
+            self._progress_timer.stop()
+
+    def closed_while_loading(self) -> bool:
+        """True if the user closed the window before the preview was ready."""
+        return self._loading and not self._force_closing
+
+    def _show_progress(self) -> None:
+        progress = self._get_progress() if self._get_progress is not None else None
+        if progress is None:
+            return
+        self.status_label.setText(_progress_text(progress))
+        if progress.total:
+            self.progress_bar.setRange(0, progress.total)
+            self.progress_bar.setValue(progress.checked)
+
     def _preview_clicked(self) -> None:
         if self._loading:
             return
         deck_id = self._current_deck_id()
         if deck_id is None:
             return
-        source_key = str(self.source_combo.currentData() or "global")
-        source_label = self.source_combo.currentText()
+        if self._sorts_by_sentence():
+            source_key = f"sentence:{self.field_combo.currentData()}"
+            source_label = self.sort_combo.currentText()
+            loading = "Reading the sentences…"
+        else:
+            source_key = str(self.source_combo.currentData() or "global")
+            source_label = self.source_combo.currentText()
+            loading = f"Loading {source_label} frequency list…"
 
         self._request_gen += 1
         req_gen = self._request_gen
-        self._loading = True
+        self._set_loading(True)
         self._plan = None
         self.preview_list.clear()
         self.preview_btn.setEnabled(False)
         self.apply_btn.setEnabled(False)
         self.apply_btn.setText("Reorder cards")
-        self.status_label.setText(f"Loading {source_label} frequency list…")
+        self.status_label.setText(loading)
 
         def _done(ok: bool, payload: Any) -> None:
             if self._force_closing or req_gen != self._request_gen:
                 return
             try:
-                self._loading = False
+                self._set_loading(False)
                 self.preview_btn.setEnabled(True)
                 if not ok:
                     self.status_label.setText(str(payload or "Preview failed."))
@@ -684,6 +828,12 @@ class ReorderFrequencyDialog(QDialog):
             self.apply_btn.setEnabled(False)
             return
         total_noun = "card" if plan.total_new_cards == 1 else "cards"
+        if plan.matched_count == 0 and plan.summary:
+            self.status_label.setText(
+                "No Japanese sentences found in this field. Try another one."
+            )
+            self.apply_btn.setEnabled(False)
+            return
         if plan.matched_count == 0:
             self.status_label.setText(
                 f'Scanned {plan.total_new_cards:,} new {total_noun} in "{plan.deck_name}", '
@@ -698,14 +848,17 @@ class ReorderFrequencyDialog(QDialog):
         else:
             unmatched_part = ""
         self.status_label.setText(
-            f"Matched {plan.matched_count:,} of {plan.total_new_cards:,} new {total_noun} using {plan.source_label}{unmatched_part}."
+            plan.summary
+            or f"Matched {plan.matched_count:,} of {plan.total_new_cards:,} new {total_noun} using {plan.source_label}{unmatched_part}."
         )
 
         for idx, item in enumerate(plan.ordered[:MAX_PREVIEW_ROWS], start=1):
             label = item.word or f"Card {item.card_id}"
+            if plan.summary and len(label) > MAX_PREVIEW_SENTENCE:
+                label = label[:MAX_PREVIEW_SENTENCE] + "…"
             reading_part = f" ({item.reading})" if item.reading and item.reading != item.word else ""
             tmpl_part = f" [{item.template_name}]" if item.template_name else ""
-            rank_part = f"Jiten #{item.rank:,}" if item.rank is not None else "unmatched"
+            rank_part = item.detail or (f"Jiten #{item.rank:,}" if item.rank is not None else "unmatched")
             self.preview_list.addItem(f"New #{idx:,} · {label}{reading_part}{tmpl_part} ({rank_part})")
         if len(plan.ordered) > MAX_PREVIEW_ROWS:
             extra = len(plan.ordered) - MAX_PREVIEW_ROWS

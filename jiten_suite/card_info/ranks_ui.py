@@ -18,7 +18,7 @@ from aqt.qt import (
 )
 
 from ..client import MEDIA_TYPE_LABELS, CustomFrequencyList
-from ..qt_helpers import qt_enum as _enum, wrap_label as _wrap
+from ..qt_helpers import hide_unless, qt_enum as _enum, wrap_label as _wrap
 from ..settings import DEFAULT_HIDDEN_RANK_MEDIA_TYPES, DEFAULT_MEDIA_RANK_ORDER, normalize_rank_order
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -170,7 +170,7 @@ class FrequencyRanksDialog(QDialog):
             else "Add a Jiten API key to load saved custom frequency lists."
         )
         self.refresh_btn.clicked.connect(lambda: self._fetch_lists(force=True))
-        self.refresh_btn.setVisible(self._show_custom_lists and self._on_fetch_lists is not None)
+        hide_unless(self.refresh_btn, self._show_custom_lists and self._on_fetch_lists is not None)
         side.addWidget(self.refresh_btn)
 
         side.addStretch(1)

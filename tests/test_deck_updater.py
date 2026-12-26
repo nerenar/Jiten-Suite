@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from typing import Any
 from unittest.mock import patch
 
 from jiten_suite.client import ORDER_RANDOM, MediaDeck
@@ -135,6 +136,17 @@ def _build_apkg_bytes(rows: list[tuple[int, list[str], str]]) -> bytes:
     finally:
         if os.path.exists(db_path):
             os.unlink(db_path)
+
+
+class _ImmediateQueryOp:
+    def __init__(self, *, parent, op, success):
+        self.parent, self.op, self.success = parent, op, success
+
+    def failure(self, _on_failure):
+        return self
+
+    def run_in_background(self):
+        self.success(self.op(self.parent.col))
 
 
 class DeckUpdateLinkTests(unittest.TestCase):
@@ -409,7 +421,7 @@ class DeckUpdateLinkTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             store = ImportedDeckStore(tmp)
-            store.update_link(
+            store.record(
                 "Main",
                 ImportedDeckLink(
                     anki_deck_id=10,
@@ -1026,20 +1038,180 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
         self.assertEqual(loaded_max(300, 1000), 300)  # chosen by the user
         self.assertEqual(loaded_max(300, 300, dtype=2), 300)  # a global frequency range
 
-    def test_undoing_an_import_never_leaves_a_wrong_link(self) -> None:
+    @staticmethod
+    def _import_controller(tmp: str, col: Any, store: ImportedDeckStore, download: Any) -> Any:
         from types import SimpleNamespace
         from jiten_suite.covers import CoverCache
+        from jiten_suite.importer.controller import ImporterController
+
+        ctrl = ImporterController(
+            mw=SimpleNamespace(col=col, reset=lambda: None), cover_cache=CoverCache(tmp), get_settings=Settings,
+            save_settings=lambda _: None, get_profile_gen=lambda: 1, anki_closing=lambda: False,
+            open_settings=lambda: None, run_background=lambda work, ok, _fail: ok(work()),
+            get_profile_name=lambda: "Main", imported_store=store,
+        )
+        ctrl.make_client = lambda _settings=None: SimpleNamespace(download_deck=lambda *_a: download())
+        return ctrl
+
+    def test_importing_a_linked_deck_again_makes_a_separate_deck(self) -> None:
+        from anki.collection import DeckIdLimit, ExportAnkiPackageOptions
         from jiten_suite.importer import controller as controller_module
 
-        class _ImmediateQueryOp:
-            def __init__(self, *, parent, op, success):
-                self.parent, self.op, self.success = parent, op, success
+        def jiten_download() -> bytes:
+            """A real package. Like Jiten's, each download has new note GUIDs and the deck's own name."""
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Collection(os.path.join(tmp, "source.anki2"))
+                did = source.decks.id("Show")
+                for word in ("猫", "犬"):
+                    note = source.new_note(source.models.by_name("Basic"))
+                    note["Front"] = word
+                    source.add_note(note, did)
+                path = os.path.join(tmp, "show.apkg")
+                source.export_anki_package(
+                    out_path=path, options=ExportAnkiPackageOptions(legacy=True), limit=DeckIdLimit(did)
+                )
+                source.close()
+                with open(path, "rb") as file:
+                    return file.read()
 
-            def failure(self, _on_failure):
-                return self
+        custom_apkg = _build_apkg_bytes([
+            (1, _make_lapis_fields("猫", "ねこ", word_id=1), ""), (2, _make_lapis_fields("犬", "いぬ", word_id=2), "")
+        ])
+        for custom in (False, True):
+            for parent, prefix in (("", ""), ("Jiten", "Jiten::")):
+                with self.subTest(custom=custom, parent=parent), tempfile.TemporaryDirectory() as tmp:
+                    col, _did, _model = self._setup_collection(tmp)
+                    try:
+                        store = ImportedDeckStore(tmp)
+                        ctrl = self._import_controller(tmp, col, store, lambda: custom_apkg if custom else jiten_download())
+                        extra = {"target_notetype_id": col.models.by_name("Basic")["id"],
+                                 "custom_field_map": {"Front": "Expression"}} if custom else {}
 
-            def run_in_background(self):
-                self.success(self.op(self.parent.col))
+                        def import_show(**kwargs):
+                            done = []
+                            with patch.object(controller_module, "QueryOp", _ImmediateQueryOp):
+                                ctrl._download_and_import(
+                                    7, {"downloadType": 1}, parent, "", "Show", False, None, lambda _msg: None,
+                                    lambda result, error: done.append((result, error)), unique_word_count=2,
+                                    **extra, **kwargs,
+                                )
+                            self.assertIsNone(done[0][1])
+
+                        def decks():
+                            return {d.name: col.decks.card_count(d.id, include_subdecks=False)
+                                    for d in col.decks.all_names_and_ids() if "Show" in d.name}
+
+                        def linked():
+                            return [link.anki_deck_name for link in store.live_links("Main", col)]
+
+                        first, second, third = (f"{prefix}Show{end}" for end in ("", " (2)", " (3)"))
+                        import_show()
+                        self.assertEqual((decks(), linked()), ({first: 2}, [first]))
+                        cards = col.db.all("select * from cards order by id")
+
+                        import_show(separate_deck=True)
+                        self.assertEqual((decks(), linked()), ({first: 2, second: 2}, [second]))
+                        self.assertEqual(col.db.all("select * from cards order by id")[:2], cards)
+                        import_show(separate_deck=True)
+                        self.assertEqual((decks(), linked()), ({first: 2, second: 2, third: 2}, [third]))
+
+                        for name, left in ((second, {first: 2, second: 2}), (first, {first: 2})):
+                            out = col.undo()
+                            ctrl.on_undo(out)
+                            ctrl.on_operation_did_execute(out.changes)
+                            self.assertEqual((decks(), linked()), (left, [name]))
+                    finally:
+                        col.close()
+
+    def test_an_old_update_window_never_changes_a_link_that_moved(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from jiten_suite.importer import controller as controller_module, update_controller, update_ui
+
+        def apkg(*words: str) -> bytes:
+            return _build_apkg_bytes([
+                (i, _make_lapis_fields(word, "", word_id=i), "") for i, word in enumerate(words, 1)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            col, _did, _model = self._setup_collection(tmp)
+            self.addCleanup(col.close)
+            store = ImportedDeckStore(tmp)
+            words = ["猫", "犬"]
+            ctrl = self._import_controller(tmp, col, store, lambda: apkg(*words))
+            ctrl.get_settings = lambda: Settings(api_key="ak_test", setup_done=True)
+            basic = col.models.by_name("Basic")["id"]
+            windows: list[dict[str, Any]] = []
+
+            def window(_parent: Any, **callbacks: Any) -> Any:
+                windows.append(callbacks)
+                return SimpleNamespace(finished=Mock(), show=lambda: None, close=lambda: None, force_close=lambda: None)
+
+            def import_show(jiten_id: int = 7, name: str = "Show", **kwargs: Any) -> None:
+                done: list[Any] = []
+                ctrl._download_and_import(
+                    jiten_id, {"downloadType": 1}, "", "", name, False, None, lambda _msg: None,
+                    lambda *args: done.append(args), unique_word_count=2, target_notetype_id=basic,
+                    custom_field_map={"Front": "Expression"}, **kwargs)
+                self.assertIsNone(done[0][1])
+
+            def links() -> list[ImportedDeckLink]:
+                return store.live_links("Main", col)
+
+            deck = MediaDeck(7, 1, "Show", unique_word_count=3)
+            with patch.object(controller_module, "QueryOp", _ImmediateQueryOp), \
+                    patch.object(update_controller, "QueryOp", _ImmediateQueryOp), \
+                    patch.object(update_ui, "DeckUpdateDialog", window), \
+                    patch.object(update_ui, "UpdateAllDecksDialog", window):
+                import_show()
+                import_show(8, "Other")
+                words.append("鳥")
+                updater = ctrl._updater
+                updater.open_update_dialog(jiten_deck_id=7, jiten_deck=deck)
+                updater.update_dialog = None
+                updater.open_update_all_dialog([(7, deck), (8, MediaDeck(8, 1, "Other", unique_word_count=3))])
+                one, everything = windows
+                plans: list[Any] = []
+                one["on_check"]({"downloadType": 1}, lambda plan, error: plans.append((plan, error)))
+                checked: list[Any] = []
+                everything["on_check_all"](lambda _msg: None, checked.extend)
+                self.assertEqual((len(plans[0][0].to_add), len(checked)), (1, 2))
+
+                import_show(separate_deck=True)
+                before, notes = links(), col.note_count()
+                self.assertEqual({link.anki_deck_name for link in before}, {"Show (2)", "Other"})
+
+                answers: list[Any] = []
+                one["on_apply"](plans[0][0], False, {"downloadType": 1}, lambda *args: answers.append(args))
+                everything["on_apply_all"]([(link, plan) for link, plan, _err in checked], False,
+                                           lambda *args: answers.append(args))
+                for result, error in answers:
+                    self.assertIsNone(result)
+                    self.assertIn("link to Jiten has changed", str(error))
+                self.assertEqual(col.note_count(), notes)
+
+                one["on_skip"]()
+                one["on_set_ignore"](True)
+                self.assertFalse(one["on_set_notetype"](basic, {"Back": "Expression"}))
+                self.assertFalse(one["on_unlink"]()[0])
+                words.pop()  # Nothing new, so a late check would save the counts.
+                one["on_check"]({"downloadType": 1}, lambda *_args: None)
+                self.assertEqual(links(), before)
+
+                # A removed link stays removed, and a current window still works.
+                words.append("鳥")
+                updater.update_dialog = None
+                updater.open_update_dialog(jiten_deck_id=8, jiten_deck=MediaDeck(8, 1, "Other", unique_word_count=3))
+                current = windows[-1]
+                current["on_check"]({"downloadType": 1}, lambda plan, error: plans.append((plan, error)))
+                current["on_apply"](plans[-1][0], False, {"downloadType": 1}, lambda *args: answers.append(args))
+                self.assertIsNone(answers[-1][1])
+                self.assertEqual(col.note_count(), notes + 1)
+                self.assertTrue(current["on_unlink"]()[0])
+                current["on_set_ignore"](True)
+                self.assertEqual([link.anki_deck_name for link in links()], ["Show (2)"])
+
+    def test_undoing_an_import_never_leaves_a_wrong_link(self) -> None:
+        from jiten_suite.importer import controller as controller_module
 
         apkg = _build_apkg_bytes([
             (1, _make_lapis_fields("猫", "ねこ", word_id=1), ""), (2, _make_lapis_fields("犬", "いぬ", word_id=2), "")
@@ -1050,14 +1222,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 try:
                     basic = col.models.by_name("Basic")
                     store = ImportedDeckStore(tmp)
-                    mw = SimpleNamespace(col=col, reset=lambda: None)
-                    ctrl = controller_module.ImporterController(
-                        mw=mw, cover_cache=CoverCache(tmp), get_settings=Settings, save_settings=lambda _: None,
-                        get_profile_gen=lambda: 1, anki_closing=lambda: False, open_settings=lambda: None,
-                        run_background=lambda work, ok, _fail: ok(work()), get_profile_name=lambda: "Main",
-                        imported_store=store,
-                    )
-                    ctrl.make_client = lambda _settings=None: SimpleNamespace(download_deck=lambda *_a: apkg)
+                    ctrl = self._import_controller(tmp, col, store, lambda: apkg)
                     before = []
                     if case == "existing deck":
                         mine = col.new_note(basic)
@@ -2588,6 +2753,19 @@ class JitenOrderUpdateTests(unittest.TestCase):
         # 犬 is no longer listed, so it stays right after 猫.
         self.assertEqual(self._order(), "山川猫犬鳥")
         self.assertEqual(self._saved(updated), "山川猫犬鳥")
+
+    def test_deck_deleted_after_the_preview_gets_no_cards(self) -> None:
+        """Anki would put them in Default."""
+        self._add("猫")
+        incoming = [
+            IncomingNote("Basic", ["Front", "Back"], {"Front": w, "Back": "x"}, [], w, "", text_key=f"txt:{w}\x1f")
+            for w in "猫犬"
+        ]
+        plan = plan_deck_update(self.col, self._link("猫"), incoming)
+        self.col.decks.remove([self.did])
+        with self.assertRaisesRegex(RuntimeError, "no longer in Anki"):
+            apply_deck_update(self.col, plan)
+        self.assertEqual(self.col.db.scalar("select count() from cards"), 0)
 
     def test_update_without_new_words_moves_nothing(self) -> None:
         self._add("猫犬鳥")

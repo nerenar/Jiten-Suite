@@ -9,7 +9,7 @@ from typing import Any
 
 from ..anki_helpers import find_sync_mapping, iter_chunks, kata_to_hira, safe_deck_and_child_ids
 from ..card_info.extract import extract_word_and_reading
-from ..settings import NoteTypeMapping, Settings
+from ..settings import Settings
 
 
 @dataclass
@@ -104,6 +104,7 @@ class RepositionItem:
     reading: str
     rank: int | None
     template_name: str = ""
+    detail: str = ""  # Shown in the preview instead of the rank.
 
 
 @dataclass
@@ -117,6 +118,7 @@ class RepositionPlan:
     changed_count: int
     ordered: list[RepositionItem] = field(default_factory=list)
     include_subdecks: bool = True
+    summary: str = ""  # Shown above the preview instead of the frequency list counts.
 
 
 @dataclass
@@ -285,7 +287,7 @@ def apply_reposition_plan(col: Any, plan: RepositionPlan) -> RepositionResult:
         return RepositionResult(repositioned_count=0, skipped_count=skipped)
 
     undo_pos = (
-        col.add_custom_undo_entry("Jiten: Reorder new cards by frequency")
+        col.add_custom_undo_entry("Jiten: Reorder new cards")
         if hasattr(col, "add_custom_undo_entry")
         else None
     )

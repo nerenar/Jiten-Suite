@@ -24,6 +24,16 @@ from .frequency import (
     parse_frequency_csv,
     plan_reposition,
 )
+from .sentence_order import (
+    SentenceCard,
+    SentenceCheckStopped,
+    SentenceProgress,
+    collect_sentence_cards,
+    find_unknown_words,
+    known_sentence_field,
+    list_note_fields,
+    plan_sentence_order,
+)
 from .suspend import (
     AUTO_SUSPEND_SYNC_LOOKBACK_MS,
     AUTO_SUSPEND_SYNC_UNDO_LABEL,
@@ -128,6 +138,7 @@ class DeckToolsController:
         self._sync_catchup_rerun: bool = False
         self._scan_seq: int = 0
         self._reorder_seq: int = 0
+        self._reorder_progress: SentenceProgress | None = None
 
     def invalidate_duplicate_index(self) -> None:
         self._dup_index = None
@@ -251,6 +262,10 @@ class DeckToolsController:
             self._custom_lists_cache = None
             self._custom_lists_key = ""
             self._custom_lists_no_plus_key = ""
+            if self._dialog is not None:
+                self._dialog._invalidate_plan()  # Its preview belongs to the old account.
+            if self._reorder_dialog is not None:
+                self._reorder_dialog.account_changed()
         if previous.deck_tools.enabled and not settings.deck_tools.enabled:
             self._close_dialog()
         prev_active = self._auto_suspend_active(previous)
@@ -295,7 +310,7 @@ class DeckToolsController:
             act_susp.triggered.connect(lambda _checked=False, did=int(deck_id): self.open_suspend_dialog(deck_id=did))
             menu.addAction(act_susp)
 
-            act_order = QAction("Reorder new cards by Jiten frequency…", menu)
+            act_order = QAction("Reorder new cards…", menu)
             act_order.triggered.connect(lambda _checked=False, did=int(deck_id): self.open_reorder_dialog(deck_id=did))
             menu.addAction(act_order)
 
@@ -1215,14 +1230,24 @@ class DeckToolsController:
             has_api_key=bool(settings.api_key.strip()),
             on_fetch_custom_lists=self._fetch_custom_lists,
             on_preview=self._run_reorder_preview,
+            on_list_fields=self._list_note_fields,
+            get_sentence_field=self._sentence_field,
+            on_field_chosen=self._save_sentence_field,
+            on_cancel_preview=self._cancel_reorder_preview,
+            get_progress=lambda: self._reorder_progress,
             on_apply=self._apply_reorder_plan,
         )
         dlg.finished.connect(self._on_reorder_dialog_closed)
         self._reorder_dialog = dlg
         dlg.show()
 
-    def _on_reorder_dialog_closed(self, _result: int) -> None:
+    def _cancel_reorder_preview(self) -> None:
         self._reorder_seq += 1
+
+    def _on_reorder_dialog_closed(self, _result: int) -> None:
+        self._cancel_reorder_preview()
+        if self._reorder_dialog is not None and self._reorder_dialog.closed_while_loading():
+            self.notify("Jiten: Sorting stopped because you closed the window. No cards were moved.", 5000)
         self._reorder_dialog = None
 
     def _fetch_custom_lists(self, done: Callable[[bool, Any], None]) -> None:
@@ -1247,21 +1272,26 @@ class DeckToolsController:
             client = JitenClient(settings.base_url, settings.api_key, timeout=15.0)
             return client.custom_frequency_lists()
 
+        def outdated() -> bool:
+            return (
+                gen != self.get_profile_gen()
+                or self.anki_closing()
+                or self.get_settings().account_key_id != expected_key
+            )
+
         def ok(lists: Any) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+            if outdated():
                 return
-            if self.get_settings().account_key_id == expected_key:
-                self._custom_lists_cache = list(lists)
-                self._custom_lists_key = expected_key
-                self._custom_lists_no_plus_key = ""
+            self._custom_lists_cache = list(lists)
+            self._custom_lists_key = expected_key
+            self._custom_lists_no_plus_key = ""
             done(True, list(lists))
 
         def fail(error: Exception) -> None:
-            if gen != self.get_profile_gen() or self.anki_closing():
+            if outdated():
                 return
             if isinstance(error, JitenError) and error.status == 403:
-                if self.get_settings().account_key_id == expected_key:
-                    self._custom_lists_no_plus_key = expected_key
+                self._custom_lists_no_plus_key = expected_key
                 done(False, "Custom frequency lists require Jiten+.")
                 return
             if isinstance(error, JitenError) and error.status == 401:
@@ -1270,6 +1300,76 @@ class DeckToolsController:
             done(False, str(error) if isinstance(error, JitenError) else f"Couldn't load lists: {error}")
 
         self.run_background(work, ok, fail)
+
+    def _list_note_fields(self, deck_id: int, include_subdecks: bool) -> list[str]:
+        col = getattr(self.mw, "col", None)
+        return [] if col is None or self.anki_closing() else list_note_fields(col, deck_id, include_subdecks)
+
+    def _sentence_fields_key(self) -> str:
+        return f"sentence_fields:{self.get_profile_name()}"
+
+    def _saved_sentence_field(self, deck_id: int) -> str:
+        try:
+            return str(self.store.get_meta(self._sentence_fields_key()).get(str(deck_id)) or "")
+        except Exception:
+            return ""
+
+    def _sentence_field(self, deck_id: int) -> str:
+        """The field the user last chose for this deck, or else the one it certainly has."""
+        saved = self._saved_sentence_field(deck_id)
+        col = getattr(self.mw, "col", None)
+        if saved or col is None or self.anki_closing():
+            return saved
+        links = self.imported_store.load(self.get_profile_name()) if self.imported_store is not None else []
+        return known_sentence_field(col, deck_id, ImportedDeckStore.deck_field_maps_from_links(links, col))
+
+    def _save_sentence_field(self, deck_id: int, field_name: str) -> None:
+        try:
+            key = self._sentence_fields_key()
+            fields = {**self.store.get_meta(key), str(deck_id): field_name}
+            self.store.set_meta(key, {did: name for did, name in fields.items() if name})
+        except Exception as error:
+            print(f"Jiten Suite: could not save the sentence field: {error!r}")
+
+    def _run_sentence_preview(
+        self, deck_id: int, include_subdecks: bool, field_name: str, done: Callable[[bool, Any], None]
+    ) -> None:
+        settings = self.get_settings()
+        if not settings.api_key.strip():
+            done(False, "Add a Jiten API key in Settings to sort by unknown words.")
+            return
+        gen = self.get_profile_gen()
+        self._reorder_seq += 1
+        req_seq = self._reorder_seq
+        progress = self._reorder_progress = SentenceProgress()
+
+        def stopped() -> bool:
+            return gen != self.get_profile_gen() or self.anki_closing() or req_seq != self._reorder_seq
+
+        def scan(col: Any) -> tuple[str, list[SentenceCard]]:
+            return collect_sentence_cards(col, deck_id, field_name, include_subdecks=include_subdecks)
+
+        def after_scan(result: tuple[str, list[SentenceCard]]) -> None:
+            if stopped():
+                return
+            deck_name, cards = result
+
+            def work() -> RepositionPlan:
+                client = JitenClient(settings.base_url, settings.api_key, timeout=45.0)
+                found = find_unknown_words(client, (card.sentence for card in cards), stopped=stopped, progress=progress)
+                return plan_sentence_order(deck_id, deck_name, cards, found, include_subdecks=include_subdecks)
+
+            self.run_background(work, lambda plan: None if stopped() else done(True, plan), fail)
+
+        def fail(error: Exception) -> None:
+            if stopped() or isinstance(error, SentenceCheckStopped):
+                return
+            done(False, str(error) if isinstance(error, JitenError) else f"Couldn't check the sentences: {error}")
+
+        if self.run_with_collection is not None:
+            self.run_with_collection(scan, after_scan, fail)
+        else:
+            after_scan(scan(self.mw.col))
 
     def _run_reorder_preview(
         self,
@@ -1287,6 +1387,9 @@ class DeckToolsController:
         problem = address_problem(settings.base_url)
         if problem:
             done(False, problem)
+            return
+        if source_key.startswith("sentence:"):
+            self._run_sentence_preview(deck_id, include_subdecks, source_key.split(":", 1)[1], done)
             return
 
         profile = self.get_profile_name()

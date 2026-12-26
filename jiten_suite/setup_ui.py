@@ -8,7 +8,6 @@ from aqt.qt import (
     QApplication,
     QCheckBox,
     QDialog,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -23,7 +22,7 @@ from aqt.qt import (
 )
 
 from .client import address_problem
-from .qt_helpers import qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label
+from .qt_helpers import form_layout, qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label
 from .settings import DEFAULT_API_BASE, Settings
 
 _PLAIN_TEXT = _enum(Qt, "TextFormat", "PlainText")
@@ -58,7 +57,7 @@ MODULE_DESCRIPTIONS: tuple[tuple[str, str, str], ...] = (
     (
         "deck_tools",
         "Jiten Deck Tools",
-        "Suspend cards you already know on Jiten and reorder new cards by frequency.",
+        "Suspend cards you already know on Jiten and reorder new cards by frequency or unknown words.",
     ),
 )
 
@@ -108,15 +107,19 @@ class WelcomeDialog(QDialog):
 
     def _fit_height(self, content: QWidget, *, extra: int = 0) -> None:
         width = max(self._target_width, min(560, self.width() or self._target_width))
+        outer = self.layout()
+        margins = outer.contentsMargins()
         layout = content.layout()
         if layout is not None:
             layout.activate()
-            content_h = layout.heightForWidth(width - 32)
+            content_h = layout.heightForWidth(width - margins.left() - margins.right())
             if content_h <= 0:
                 content_h = layout.sizeHint().height()
         else:
             content_h = content.sizeHint().height()
-        height = content_h + self.primary_button.sizeHint().height() + 44 + extra
+        # Account for native layout margins and spacing (larger on macOS) plus 12 px padding.
+        chrome = margins.top() + margins.bottom() + max(0, outer.spacing()) + self._footer_stack.sizeHint().height() + 12
+        height = content_h + chrome + extra
         screen = QApplication.primaryScreen()
         if screen is not None:
             height = min(height, screen.availableGeometry().height() - 64)
@@ -269,7 +272,7 @@ class WelcomeDialog(QDialog):
         steps_layout.addWidget(steps_label)
         root.addWidget(steps_box)
 
-        self._connect_form = QFormLayout()
+        self._connect_form = form_layout()
         self._connect_form.setContentsMargins(0, 0, 0, 0)
         self._connect_form.setSpacing(8)
 
@@ -441,6 +444,7 @@ class WelcomeDialog(QDialog):
                 self._set_testing(False)
                 if not ok:
                     self._set_connect_status(message or "Couldn't connect to Jiten.", ok=False)
+                    self._fit_height(self._connect_content, extra=16)
                     return
                 self._connected = True
                 self.result_api_key = api_key

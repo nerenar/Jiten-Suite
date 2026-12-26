@@ -87,6 +87,7 @@ class ImporterController:
         self._session_cache = SessionCache(max_entries=160, ttl_seconds=300.0)
         self._username_by_key: dict[str, str] = {}
         self._username_lock = threading.Lock()
+        self._plus_by_key: dict[str, bool] = {}  # Checked once per session for each account.
         self._dialog: Any = None
         self._rate_limiter = RateLimiter()
         self._import_inflight: bool = False
@@ -125,6 +126,7 @@ class ImporterController:
         self._rate_limiter.clear()
         with self._username_lock:
             self._username_by_key.clear()
+        self._plus_by_key.clear()
         self._import_inflight = False
         self._pending_settings_refresh = False
         self._updater.reset_state()
@@ -221,6 +223,24 @@ class ImporterController:
             done(None, error)
 
         self.run_background(fetch, success, fail)
+
+    def _check_plus(self, done: Callable[[bool], None]) -> None:
+        """Reports whether the account has Jiten+. Says nothing if that can't be checked."""
+        settings = self.get_settings()
+        key = settings.account_key_id
+        if not settings.api_key.strip():
+            done(False)
+            return
+        if key in self._plus_by_key:
+            done(self._plus_by_key[key])
+            return
+
+        def ok(has_plus: bool) -> None:
+            if self.get_settings().account_key_id == key:
+                self._plus_by_key[key] = has_plus
+                done(has_plus)
+
+        self._run_lookup(settings, self.make_client(settings).has_jiten_plus, ok, lambda _value, _error: None)
 
     def _invalidate_personal_list_cache(self) -> None:
         prefixes = tuple(f"list:{src}:" for src in AUTH_ONLY_SOURCES) + ("study_count:",)
@@ -507,6 +527,7 @@ class ImporterController:
         children_deck_count: int = 0,
         target_notetype_id: int | None = None,
         custom_field_map: dict[str, str] | None = None,
+        separate_deck: bool = False,
     ) -> None:
         if self._import_inflight:
             on_done(None, JitenError("config", "Another deck import is already running."))
@@ -551,7 +572,9 @@ class ImporterController:
                     if col is None:
                         raise RuntimeError("Collection closed")
                     eff_target = target_deck_name
-                    if (
+                    if separate_deck:
+                        eff_target = self._unused_deck_name(col, eff_target, parent_deck)
+                    elif (
                         eff_target
                         and self.imported_store is not None
                         and self.get_profile_name is not None
@@ -764,6 +787,16 @@ class ImporterController:
 
         available = [(did, name) for did, name in all_decks if did not in other_linked_ids]
         return available, current_link, bool(all_decks)
+
+    @staticmethod
+    def _unused_deck_name(col: Any, target_name: str, parent_deck: str) -> str:
+        """target_name, or "target_name (2)" and so on if Anki already has that deck."""
+        leaf = name = _clean_deck_segment(target_name) or "Jiten Deck"
+        number = 1
+        while col.decks.id_for_name(_destination_deck_name(name, parent_deck)) is not None:
+            number += 1
+            name = f"{leaf} ({number})"
+        return name
 
     def _avoid_linked_name_collision(
         self,
@@ -995,6 +1028,7 @@ class ImporterController:
             on_get_cached_count=self._get_cached_count,
             on_get_cached_detail=self._get_cached_detail,
             on_load_cover=self._load_cover,
+            on_check_plus=self._check_plus,
             on_import=self._download_and_import,
             on_save_prefs=self._save_download_prefs,
             on_list_anki_decks=self._list_anki_decks,

@@ -545,6 +545,14 @@ def _confirm(p: Any, proceed: Callable[[], None], cancel: Callable[[], None]) ->
     dialog.accepted.connect(proceed)
     dialog.rejected.connect(cancel)
     dialog.show()
+    # On macOS, Anki's main window comes back in front when the progress window closes, so raise this after that.
+    _schedule(50, lambda: _raise_preview(dialog))
+
+
+def _raise_preview(dialog: Any) -> None:
+    if _preview_dialog is dialog:
+        dialog.raise_()
+        dialog.activateWindow()
 
 
 def _preview_closed(_result: int) -> None:
@@ -1313,7 +1321,7 @@ def setup(mw: Any) -> None:
     _suspend_known_action.triggered.connect(lambda _checked=False: _safe(open_suspend_known)())
     _menu.addAction(_suspend_known_action)
 
-    _reorder_freq_action = QAction("Reorder new cards by frequency…", _menu)
+    _reorder_freq_action = QAction("Reorder new cards…", _menu)
     _reorder_freq_action.triggered.connect(lambda _checked=False: _safe(open_reorder_freq)())
     _menu.addAction(_reorder_freq_action)
 

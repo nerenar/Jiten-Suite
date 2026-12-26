@@ -33,6 +33,7 @@ from .settings import (
 )
 
 ME_PATH = "/api/auth/me"
+PLUS_STATUS_PATH = "/api/jiten-plus/status"
 IMPORT_PATH = "/api/user/vocabulary/import-from-anki"
 RESOLVE_PATH = "/api/user/vocabulary/resolve-words"
 CARDS_PATH = "/api/user/vocabulary/cards"
@@ -367,6 +368,15 @@ def _pick_title(language: str, original: str, romaji: str, english: str) -> str:
     return original or romaji or english
 
 
+def join_titles(parent_title: str, sub_title: str) -> str:
+    """'Parent - Episode 1', unless the title already starts with the parent's."""
+    p = (parent_title or "").strip()
+    s = (sub_title or "").strip()
+    if not p or not s or s.lower().startswith(p.lower()):
+        return s or p
+    return f"{p} - {s}"
+
+
 @dataclass
 class MediaDeck:
     deck_id: int
@@ -392,6 +402,10 @@ class MediaDeck:
     study_deck_type_label: str = ""
     media_list_status: int | None = None
     building: bool = False
+    # Only filled in for Study Decks of an episode or volume.
+    parent_original_title: str = ""
+    parent_romaji_title: str = ""
+    parent_english_title: str = ""
 
     @property
     def total_coverage(self) -> float:
@@ -434,12 +448,21 @@ class MediaDeck:
     def title_for(self, language: str) -> str:
         return _pick_title(language, self.original_title, self.romaji_title, self.english_title)
 
+    def parent_title_for(self, language: str) -> str:
+        return _pick_title(language, self.parent_original_title, self.parent_romaji_title, self.parent_english_title)
+
+    def full_title_for(self, language: str) -> str:
+        return join_titles(self.parent_title_for(language), self.title_for(language))
+
     def secondary_title_for(self, language: str) -> str:
-        primary = self.title_for(language)
-        for candidate in (self.romaji_title, self.english_title, self.original_title):
-            if candidate and candidate != primary:
-                return candidate
-        return ""
+        """The title in another language. Episodes give their show's, since "Episode 1" says nothing."""
+        if self.parent_title_for(language):
+            primary = self.parent_title_for(language)
+            others = (self.parent_romaji_title, self.parent_english_title, self.parent_original_title)
+        else:
+            primary = self.title_for(language)
+            others = (self.romaji_title, self.english_title, self.original_title)
+        return next((title for title in others if title and title != primary), "")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -531,6 +554,8 @@ class MediaDeck:
         romaji = str(item.get("romajiTitle") or "").strip() or name
         english = str(item.get("englishTitle") or "").strip() or name
         cover = str(item.get("coverName") or "").strip()
+        if not cover or cover == "nocover.jpg":
+            cover = str(item.get("parentCoverName") or "").strip() or cover
         if not cover:
             group_covers = item.get("groupCoverNames")
             if isinstance(group_covers, list):
@@ -560,6 +585,10 @@ class MediaDeck:
             study_deck_type=deck_type,
             study_deck_type_label=STUDY_DECK_TYPE_LABELS.get(deck_type, "Study deck"),
             building=bool(item.get("building", False)),
+            parent_deck_id=_safe_int(item.get("parentDeckId")) or None,
+            parent_original_title=str(item.get("parentTitle") or "").strip(),
+            parent_romaji_title=str(item.get("parentRomajiTitle") or "").strip(),
+            parent_english_title=str(item.get("parentEnglishTitle") or "").strip(),
         )
 
 
@@ -777,6 +806,18 @@ class ExampleSentence:
         parent = data.get("sourceDeckParent") if isinstance(data.get("sourceDeckParent"), dict) else {}
         src_id = _safe_int(src.get("deckId")) or None
         parent_id = _safe_int(parent.get("deckId")) or None
+        text = str(data.get("text") or "")
+        # Jiten counts emoji and rare kanji such as 𠮟 as two characters. Python counts one.
+        offsets = [i for i, char in enumerate(text) for _ in range(2 if ord(char) > 0xFFFF else 1)] + [len(text)]
+
+        def span(pos: int, length: int) -> tuple[int, int]:
+            if pos + length >= len(offsets):
+                return pos, length  # Past the end. Rendering handles it.
+            return offsets[pos], offsets[pos + length] - offsets[pos]
+
+        word_position, word_length = span(
+            max(0, _safe_int(data.get("wordPosition"))), max(0, _safe_int(data.get("wordLength")))
+        )
         raw_furi = data.get("furigana")
         furigana: list[SentenceFurigana] = []
         if isinstance(raw_furi, list):
@@ -787,12 +828,13 @@ class ExampleSentence:
                 length = _safe_int(item.get("length"), 0)
                 reading = str(item.get("reading") or "")
                 if pos >= 0 and length > 0 and reading:
+                    pos, length = span(pos, length)
                     furigana.append(SentenceFurigana(position=pos, length=length, reading=reading))
         return cls(
             sentence_id=_safe_int(data.get("sentenceId")),
-            text=str(data.get("text") or ""),
-            word_position=max(0, _safe_int(data.get("wordPosition"))),
-            word_length=max(0, _safe_int(data.get("wordLength"))),
+            text=text,
+            word_position=word_position,
+            word_length=word_length,
             source_deck_id=src_id,
             source_parent_deck_id=parent_id,
             source_original_title=str(src.get("originalTitle") or ""),
@@ -1005,6 +1047,13 @@ class JitenClient:
             username=str(data.get("userName") or ""),
             display_name=str(data.get("displayName") or ""),
         )
+
+    def has_jiten_plus(self) -> bool:
+        data = self._request("GET", PLUS_STATUS_PATH, timeout=15.0, require_auth=True)
+        tier = data.get("tier") if isinstance(data, dict) else None
+        if not isinstance(tier, str) or not tier:
+            raise JitenError("server", "Jiten sent an unexpected response.")
+        return tier.lower() != "none"  # "trial" or "full"
 
     def import_cards(
         self,
@@ -1302,7 +1351,7 @@ class JitenClient:
         if not isinstance(data, list):
             raise JitenError("server", "Jiten sent an unexpected study decks response.")
         decks: list[MediaDeck] = []
-        needle = (title_filter or "").strip().lower()
+        wanted = (title_filter or "").lower().split()
         for item in data:
             if not isinstance(item, dict) or not item.get("userStudyDeckId"):
                 continue
@@ -1310,13 +1359,10 @@ class JitenClient:
             if _safe_int(item.get("deckType"), -1) == STUDY_DECK_TYPE_KANJI_DYNAMIC:
                 continue
             deck = MediaDeck.from_study_deck_api(item)
-            if needle:
-                haystack = " ".join(
-                    part.lower()
-                    for part in (deck.original_title, deck.romaji_title, deck.english_title, str(item.get("name") or ""))
-                    if part
-                )
-                if needle not in haystack:
+            if wanted:
+                titles = [deck.full_title_for(language) for language in ("original", "romaji", "english")]
+                haystack = " ".join([*titles, str(item.get("name") or "")]).lower()
+                if not all(word in haystack for word in wanted):
                     continue
             decks.append(deck)
         return DeckPage(decks=decks, total_items=len(decks), page_size=max(1, len(decks)), offset=0)
@@ -1411,6 +1457,14 @@ class JitenClient:
             if val in KNOWN_STATE_LABELS and val not in states:
                 states.append(val)
         return states
+
+    def parse_sentences(self, sentences: list[str]) -> dict[str, Any]:
+        """Splits each sentence into Jiten words, with the account's known states and frequency ranks."""
+        data = self._request("POST", "/api/reader/parse", body={"text": sentences}, timeout=90.0, require_auth=True)
+        tokens = data.get("tokens") if isinstance(data, dict) else None
+        if not isinstance(tokens, list) or len(tokens) != len(sentences) or not isinstance(data.get("vocabulary"), list):
+            raise JitenError("server", "Jiten sent an unexpected parser response.")
+        return data
 
     def lookup_known_states(self, pairs: list[tuple[int, int]]) -> dict[tuple[int, int], list[int]]:
         """Batch-fetches Jiten KnownState lists via POST /api/reader/lookup-vocabulary.

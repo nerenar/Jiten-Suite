@@ -38,6 +38,7 @@ UpdateSignature = tuple[str, int, int, int]
 
 
 # Undo steps that also change saved deck links.
+_LINK_CHANGED = "This deck's link to Jiten has changed. Close this window and open Update again."
 _LINK_UNDO_NAMES = ("Jiten: Update ", IMPORT_UNDO_NAME)
 
 
@@ -479,6 +480,10 @@ class DeckUpdateController:
             self.host.schedule(STUDY_UPDATE_STARTUP_DELAY_MS, _run_study_startup_check)
             self.host.schedule(UPDATE_CHECK_STARTUP_DELAY_MS, _run_media_startup_check)
 
+    def _links_unchanged(self, profile: str, links: list[ImportedDeckLink]) -> bool:
+        store = self.host.imported_store
+        return store is not None and all(store.is_linked(profile, link) for link in links)
+
     def save_update(
         self,
         profile: str,
@@ -491,7 +496,8 @@ class DeckUpdateController:
         if self.host.imported_store is None:
             return False
         try:
-            self.host.imported_store.update_link(profile, after)
+            if not self.host.imported_store.update_link(profile, after):
+                return False
         except OSError as err:
             if notify_error and self.host.notify is not None:
                 self.host.notify(f"Deck updated in Anki, but could not save Jiten link state: {err}", 8000)
@@ -558,7 +564,10 @@ class DeckUpdateController:
         if self.host.imported_store is None:
             return before, False
         try:
-            self.host.imported_store.update_link(profile, updated)
+            if not self.host.imported_store.update_link(profile, updated):
+                if notify_changed and self.host.notify is not None:
+                    self.host.notify(_LINK_CHANGED, 5000)
+                return before, False
         except OSError as err:
             if self.host.notify is not None:
                 self.host.notify(f"Could not save Jiten deck link changes: {err}", 7000)
@@ -887,7 +896,7 @@ class DeckUpdateController:
                         link,
                         incoming,
                         settings=cur_settings,
-                        jiten_title=deck.title_for(cur_settings.title_language),
+                        jiten_title=deck.full_title_for(cur_settings.title_language),
                         jiten_unique_word_count=int(deck.unique_word_count or 0),
                         jiten_word_count=0 if link.is_study_deck else int(deck.word_count or 0),
                         jiten_children_count=0 if link.is_study_deck else int(deck.children_deck_count or 0),
@@ -907,7 +916,7 @@ class DeckUpdateController:
                         return
                     plan, res = outcome
                     if res is None:
-                        name = plan.anki_deck_name or deck.title_for(cur_settings.title_language)
+                        name = plan.anki_deck_name or deck.full_title_for(cur_settings.title_language)
                         skipped_empty_decks.append(name)
                         step(idx + 1)
                         return
@@ -916,7 +925,7 @@ class DeckUpdateController:
                     total_added += added_n
                     total_removed += removed_n
                     if added_n or removed_n:
-                        updated_decks.append(plan.anki_deck_name or deck.title_for(cur_settings.title_language))
+                        updated_decks.append(plan.anki_deck_name or deck.full_title_for(cur_settings.title_language))
                     _saved_link, saved_ok = self._record_applied_update(
                         profile,
                         link,
@@ -930,7 +939,7 @@ class DeckUpdateController:
                     if saved_ok:
                         self._prune_stale_attempts(sig)
                     else:
-                        link_save_failed_decks.append(plan.anki_deck_name or deck.title_for(cur_settings.title_language))
+                        link_save_failed_decks.append(plan.anki_deck_name or deck.full_title_for(cur_settings.title_language))
                     step(idx + 1)
 
                 def apply_fail(err: Exception) -> None:
@@ -992,7 +1001,7 @@ class DeckUpdateController:
                     has_counts = True
                     cached_u = max(0, int(total))
             jiten_title = (
-                (jiten_deck.title_for(settings.title_language) if jiten_deck is not None else "")
+                (jiten_deck.full_title_for(settings.title_language) if jiten_deck is not None else "")
                 or link.study_deck_title
                 or link.anki_deck_name
                 or f"Jiten Study Deck #{link.study_deck_id}"
@@ -1016,7 +1025,7 @@ class DeckUpdateController:
                 has_counts = True
                 cached_u, cached_c = max(0, int(pair[0])), max(0, int(pair[1]))
 
-        jiten_title = jiten_deck.title_for(settings.title_language) if jiten_deck is not None else ""
+        jiten_title = jiten_deck.full_title_for(settings.title_language) if jiten_deck is not None else ""
         has_badge = link.has_update(cached_u, cached_c) if has_counts else False
         change_label = link.update_change_label(cached_u, cached_c) if has_badge else ""
         return _CachedDeckState(jiten_deck, has_counts, cached_u, cached_c, jiten_title, has_badge, change_label)
@@ -1135,7 +1144,7 @@ class DeckUpdateController:
                     latest_counts["unique"] = len(incoming)
                     latest_counts["children"] = 0
                 title = (
-                    deck_info.title_for(cur_settings.title_language)
+                    deck_info.full_title_for(cur_settings.title_language)
                     if deck_info is not None
                     else cached.title
                 )
@@ -1190,6 +1199,9 @@ class DeckUpdateController:
             payload: dict[str, Any],
             done: Callable[[DeckUpdateResult | None, Exception | None], None],
         ) -> None:
+            if not self._links_unchanged(profile, [latest_link_box[0]]):
+                done(None, JitenError("config", _LINK_CHANGED))
+                return
             if not self.host.begin_deck_operation():
                 done(None, JitenError("config", "Another deck operation is already running."))
                 return
@@ -1259,6 +1271,8 @@ class DeckUpdateController:
             return ok
 
         def on_unlink() -> tuple[bool, str]:
+            if not self._links_unchanged(profile, [latest_link_box[0]]):
+                return False, _LINK_CHANGED
             ok, message = self.host.unlink_link(latest_link_box[0])
             if ok and self.host.notify is not None:
                 self.host.notify(message, 4000)
@@ -1346,7 +1360,7 @@ class DeckUpdateController:
                     done(results_acc)
                     return
                 link, deck = pairs[idx]
-                name = link.anki_deck_name or deck.title_for(cur_settings.title_language)
+                name = link.anki_deck_name or deck.full_title_for(cur_settings.title_language)
                 on_progress(f"Checking {idx + 1} of {len(pairs)}: {name}…")
                 payload = dict(link.download_payload or {})
 
@@ -1365,7 +1379,7 @@ class DeckUpdateController:
                             link,
                             incoming,
                             settings=cur_settings,
-                            jiten_title=deck.title_for(cur_settings.title_language),
+                            jiten_title=deck.full_title_for(cur_settings.title_language),
                             jiten_unique_word_count=max(0, int(deck.unique_word_count or 0)),
                             jiten_word_count=0 if link.is_study_deck else max(0, int(deck.word_count or 0)),
                             jiten_children_count=max(0, int(deck.children_deck_count or 0)),
@@ -1424,6 +1438,9 @@ class DeckUpdateController:
             remove_unstudied: bool,
             done: Callable[[str | None, Exception | None], None],
         ) -> None:
+            if not self._links_unchanged(profile, [link for link, _plan in selected]):
+                done(None, JitenError("config", _LINK_CHANGED))
+                return
             if not self.host.begin_deck_operation():
                 done(None, JitenError("config", "Another deck operation is already running."))
                 return

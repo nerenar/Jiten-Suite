@@ -39,7 +39,7 @@ from . import __version__
 from .card_info.ranks_ui import FrequencyRanksDialog
 from .client import MEDIA_TYPE_LABELS, READABLE_STATUS_LABELS, CustomFrequencyList, address_problem
 from .coverage.render import TAB_LABELS
-from .qt_helpers import qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label as _wrap
+from .qt_helpers import form_layout, native_shortcut, qt_enum as _enum, set_form_row_visible as _set_form_row_visible, status_color as _status_color, wrap_label as _wrap
 from .settings import (
     DEFAULT_API_BASE,
     DEFAULT_SENTENCE_MODE,
@@ -328,8 +328,8 @@ class SettingsDialog(QDialog):
 
         self.account_details = QWidget()
         layout.addWidget(self.account_details)
-        form = QFormLayout(self.account_details)
-        form.setContentsMargins(0, 0, 0, 0)
+        form = form_layout(self.account_details)
+        form.setContentsMargins(0, 0, 0, 4)
         self._account_form = form
 
         self.key_edit = QLineEdit()
@@ -519,14 +519,14 @@ class SettingsDialog(QDialog):
 
         display = QGroupBox("Display")
         display_layout = QVBoxLayout(display)
-        form = QFormLayout()
+        form = form_layout()
         form.setFieldGrowthPolicy(_FIELDS_AT_SIZE_HINT)
 
         self._tab_checks: dict[str, QCheckBox] = {}
         tabs_grid = QGridLayout()
         tabs_grid.setContentsMargins(0, 0, 0, 0)
         tabs_grid.setHorizontalSpacing(14)
-        tabs_grid.setVerticalSpacing(4)
+        tabs_grid.setVerticalSpacing(6)
         for idx, (key, label) in enumerate(TAB_LABELS):
             check = QCheckBox(label)
             check.toggled.connect(self._sync_cov_tab_controls)
@@ -598,7 +598,7 @@ class SettingsDialog(QDialog):
 
         refresh_box = QGroupBox("Refresh")
         refresh_layout = QVBoxLayout(refresh_box)
-        r_form = QFormLayout()
+        r_form = form_layout()
         r_form.setFieldGrowthPolicy(_FIELDS_AT_SIZE_HINT)
 
         self.cov_refresh_combo = QComboBox()
@@ -670,15 +670,18 @@ class SettingsDialog(QDialog):
 
         box = QGroupBox("Import defaults")
         box_layout = QVBoxLayout(box)
-        form = QFormLayout()
+        form = form_layout()
 
         parent_row = QHBoxLayout()
         self.imp_use_parent_check = QCheckBox("Under parent deck:")
         self.imp_parent_edit = QLineEdit()
         self.imp_parent_edit.setPlaceholderText("Jiten")
+        self.imp_parent_edit.setMinimumWidth(140)
+        self.imp_parent_edit.setMaximumWidth(260)
         self.imp_use_parent_check.toggled.connect(self.imp_parent_edit.setEnabled)
         parent_row.addWidget(self.imp_use_parent_check)
-        parent_row.addWidget(self.imp_parent_edit, 1)
+        parent_row.addWidget(self.imp_parent_edit)
+        parent_row.addStretch(1)
         form.addRow("Destination", parent_row)
         box_layout.addLayout(form)
 
@@ -783,7 +786,7 @@ class SettingsDialog(QDialog):
         self._ci_rank_opts = QWidget()
         rank_opts_layout = QVBoxLayout(self._ci_rank_opts)
         rank_opts_layout.setContentsMargins(20, 0, 0, 2)
-        rank_opts_layout.setSpacing(4)
+        rank_opts_layout.setSpacing(6)
 
         self.ci_custom_lists_check = QCheckBox("Show saved custom frequency lists (Jiten+)")
         self.ci_custom_lists_check.setToolTip("Show ranks from custom frequency lists saved on your Jiten account.")
@@ -811,8 +814,8 @@ class SettingsDialog(QDialog):
         box_layout.addWidget(self.ci_furigana_check)
 
         self._ci_sent_opts = QWidget()
-        self._ci_sent_form = QFormLayout(self._ci_sent_opts)
-        self._ci_sent_form.setContentsMargins(20, 2, 0, 2)
+        self._ci_sent_form = form_layout(self._ci_sent_opts)
+        self._ci_sent_form.setContentsMargins(20, 2, 0, 8)
         self._ci_sent_form.setSpacing(6)
         self._ci_sent_form.setFieldGrowthPolicy(_FIELDS_AT_SIZE_HINT)
 
@@ -888,7 +891,7 @@ class SettingsDialog(QDialog):
         self.dt_enabled_check.toggled.connect(self._on_dt_module_toggled)
         layout.addWidget(self.dt_enabled_check)
         layout.addWidget(
-            _tab_subtitle("Suspend cards you already know on Jiten and reorder new cards by frequency.")
+            _tab_subtitle("Suspend cards you already know on Jiten and reorder new cards by frequency or unknown words.")
         )
 
         self.dt_body = QWidget()
@@ -949,7 +952,7 @@ class SettingsDialog(QDialog):
         self.dt_auto_suspend_dups_check = QCheckBox("Automatically suspend duplicate new cards when reviewing")
         self.dt_auto_suspend_dups_check.setToolTip(
             "Suspends duplicate new cards in other Jiten-connected decks after non-Again reviews or AnkiWeb sync. "
-            "Undo with Ctrl+Z or Unsuspend all."
+            f"Undo with {native_shortcut('Ctrl+Z')} or Unsuspend all."
         )
         self.dt_auto_suspend_dups_check.toggled.connect(self._update_dt_auto_suspend_controls)
         dup_layout.addWidget(self.dt_auto_suspend_dups_check)
@@ -968,13 +971,13 @@ class SettingsDialog(QDialog):
         dup_layout.addWidget(self.dt_auto_suspend_cross_wrap)
         body_layout.addWidget(dup_box)
 
-        reorder_box = QGroupBox("Reorder new cards by Jiten frequency")
+        reorder_box = QGroupBox("Reorder new cards")
         reorder_layout = QVBoxLayout(reorder_box)
         reorder_layout.setSpacing(6)
         reorder_row = QHBoxLayout()
         self.dt_open_reorder_btn: QPushButton | None = None
         if self.on_open_reorder_freq is not None:
-            self.dt_open_reorder_btn = QPushButton("Reorder new cards by frequency…")
+            self.dt_open_reorder_btn = QPushButton("Reorder new cards…")
             self.dt_open_reorder_btn.clicked.connect(self._open_reorder_clicked)
             reorder_row.addWidget(self.dt_open_reorder_btn)
         reorder_row.addStretch(1)

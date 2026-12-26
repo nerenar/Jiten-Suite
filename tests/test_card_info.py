@@ -558,6 +558,14 @@ class ClientCardInfoTests(unittest.TestCase):
         self.assertEqual(sents[0].source_deck_id, 102)
         self.assertEqual(sents[0].source_parent_deck_id, 100)
         self.assertEqual(sents[0].source_title_for("english"), "Show Name - Episode 1")
+
+        # Jiten counts an emoji or rare kanji as two characters.
+        rare = ExampleSentence.from_api({
+            "text": "😀𠮟る猫", "wordPosition": 2, "wordLength": 3,
+            "furigana": [{"position": 2, "length": 2, "reading": "しか"}, {"position": 5, "length": 1, "reading": "ねこ"}],
+        })
+        self.assertEqual(rare.text[rare.word_position:rare.word_position + rare.word_length], "𠮟る")
+        self.assertEqual([(f.position, f.length) for f in rare.furigana], [(1, 1), (3, 1)])
         self.assertEqual(sents[0].furigana[0].reading, "ねこ")
 
     def test_audio_settings_and_tts_endpoints(self):

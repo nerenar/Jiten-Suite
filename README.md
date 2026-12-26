@@ -39,7 +39,7 @@ Adds a Jiten Info bar on the back of Japanese cards. Click to load word status (
 ### Deck Tools
 - **Suspend known cards:** Preview and suspend unreviewed new cards already known on Jiten, with undo and revert.
 - **Auto-suspend duplicate new cards:** Optionally suspend matching new cards in your other Jiten-connected decks as you review, or after syncing reviews from other devices.
-- **Reorder new cards by frequency:** Sort new cards by global, media type, or custom Jiten+ frequency lists.
+- **Reorder new cards:** Sort by global, media type, or custom Jiten+ frequency lists, or by unknown words in your own sentences (i+1). Sentence sorting needs an account and sends your sentences to Jiten.
 
 ## Backups
 

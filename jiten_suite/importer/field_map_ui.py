@@ -17,7 +17,7 @@ from aqt.qt import (
     QWidget,
 )
 
-from ..qt_helpers import fit_dialog_height, qt_enum, status_color, wrap_label
+from ..qt_helpers import fit_dialog_height, qt_enum, set_wrapped_policy, status_color, wrap_label
 from .field_map import (
     JITEN_APKG_FIELD_EXAMPLES,
     JITEN_APKG_FIELDS,
@@ -63,12 +63,12 @@ class FieldMappingDialog(QDialog):
         intro = wrap_label(
             f'Choose which Jiten fields to copy into each field of "{notetype_name}".'
         )
-        intro.setSizePolicy(_POL_PREFERRED, _POL_MAXIMUM)
+        set_wrapped_policy(intro, _POL_PREFERRED, _POL_MAXIMUM)
         layout.addWidget(intro)
 
         if for_existing_deck:
             note = wrap_label("Changes apply to newly added cards only.")
-            note.setSizePolicy(_POL_PREFERRED, _POL_MAXIMUM)
+            set_wrapped_policy(note, _POL_PREFERRED, _POL_MAXIMUM)
             note.setStyleSheet("color: palette(placeholder-text);")
             layout.addWidget(note)
 
@@ -117,7 +117,7 @@ class FieldMappingDialog(QDialog):
             layout.addWidget(form_host)
 
         self.status_label = wrap_label("")
-        self.status_label.setSizePolicy(_POL_PREFERRED, _POL_MAXIMUM)
+        set_wrapped_policy(self.status_label, _POL_PREFERRED, _POL_MAXIMUM)
         layout.addWidget(self.status_label)
         layout.addStretch(1)
 

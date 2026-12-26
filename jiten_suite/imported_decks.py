@@ -215,6 +215,11 @@ class ImportedDeckLink:
     field_map: dict[str, str] = field(default_factory=dict)
     imported_note_word_ids: dict[int, tuple[int, int]] = field(default_factory=dict)
 
+    def connects_same_decks(self, other: "ImportedDeckLink") -> bool:
+        return (self.anki_deck_id, self.jiten_deck_id, self.study_deck_id or 0) == (
+            other.anki_deck_id, other.jiten_deck_id, other.study_deck_id or 0
+        )
+
     @property
     def is_study_deck(self) -> bool:
         return self.study_deck_id is not None and self.study_deck_id > 0
@@ -709,21 +714,21 @@ class ImportedDeckStore:
         return updated
 
     @_locked
-    def update_link(self, profile_name: str, updated_link: ImportedDeckLink) -> list[ImportedDeckLink]:
-        existing = self.load(profile_name)
-        out: list[ImportedDeckLink] = []
-        replaced = False
-        for item in existing:
-            if self._matches_link(item, updated_link):
-                if not replaced:
-                    out.append(updated_link)
-                    replaced = True
-            else:
-                out.append(item)
-        if not replaced:
-            out.insert(0, updated_link)
-        self.save(profile_name, out)
-        return out
+    def update_link(self, profile_name: str, updated_link: ImportedDeckLink) -> bool:
+        """Saves new details for a link. Returns False if that Anki deck and Jiten deck aren't linked anymore.
+
+        An Update window can stay open while its link is removed or moves to another deck. It must not bring it back.
+        """
+        links = self.load(profile_name)
+        index = next((i for i, item in enumerate(links) if item.connects_same_decks(updated_link)), None)
+        if index is None:
+            return False
+        links[index] = updated_link
+        self.save(profile_name, links)
+        return True
+
+    def is_linked(self, profile_name: str, link: ImportedDeckLink) -> bool:
+        return any(item.connects_same_decks(link) for item in self.load(profile_name))
 
     @_locked
     def remove_for_jiten_deck(self, profile_name: str, jiten_deck_id: int) -> bool:

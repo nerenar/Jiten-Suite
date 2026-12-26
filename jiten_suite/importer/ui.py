@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Callable
 
 from aqt.qt import (
@@ -60,12 +61,16 @@ from ..client import (
     MediaDeck,
     build_download_payload,
     exclusions_apply,
+    join_titles,
     local_word_count,
     min_target_coverage_for,
     resolve_cover_url,
 )
 from ..qt_helpers import (
     fit_dialog_height,
+    form_layout,
+    hide_unless,
+    limit_list_height,
     open_url_safely,
     qt_enum as _enum,
     set_form_row_visible as _set_form_row_visible,
@@ -145,13 +150,16 @@ def _format_difficulty(value: float) -> str:
     return f"{value:.1f}"
 
 
-def _scaled_pixmap(raw_bytes: bytes, width: int, height: int) -> QPixmap | None:
+def _scaled_pixmap(raw_bytes: bytes, width: int, height: int, ratio: float = 1.0) -> QPixmap | None:
+    """``ratio`` is the screen's pixel ratio, so covers stay sharp on Retina and other scaled screens."""
     pix = QPixmap()
     if not pix.loadFromData(raw_bytes):
         return None
     if pix.isNull():
         return None
-    return pix.scaled(width, height, _KEEP_ASPECT, _SMOOTH_TRANSFORM)
+    pix = pix.scaled(round(width * ratio), round(height * ratio), _KEEP_ASPECT, _SMOOTH_TRANSFORM)
+    pix.setDevicePixelRatio(ratio)
+    return pix
 
 
 class _CoverageBar(QWidget):
@@ -262,11 +270,7 @@ QGroupBox#jimp-group::title {
     padding: 0 4px;
 }
 QPushButton#jimp-primary {
-    padding: 6px 16px;
     font-weight: 600;
-}
-QPushButton#jimp-secondary {
-    padding: 6px 12px;
 }
 QPushButton#jimp-link {
     text-align: left;
@@ -276,21 +280,34 @@ QPushButton#jimp-link {
     text-decoration: underline;
 }
 """
+if sys.platform != "darwin":  # Padding makes macOS draw square buttons instead of its own.
+    _DIALOG_STYLE += """
+QPushButton#jimp-primary { padding: 6px 16px; }
+QPushButton#jimp-secondary { padding: 6px 12px; }
+"""
+
+
+class _DeckList(QListWidget):
+    """Only a click picks a deck. By default, dragging picks and loads every deck the mouse passes."""
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        event.accept()
 
 
 class _DeckTitleLabel(QLabel):
-    """Fit the catalogue title to the space left beside the In Anki badge."""
+    """Shortens a line in the deck list to the space it has, and shows all of it in the tooltip."""
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, parent_title: str = "", *, style: str = "font-size: 13px; font-weight: 600;"):
         super().__init__()
         self.setTextFormat(_PLAIN_TEXT)
-        self.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.setStyleSheet(style)
         self.setSizePolicy(_POL_IGNORED, _POL_PREFERRED)
-        self.set_title(title)
+        self.set_title(title, parent_title)
 
-    def set_title(self, title: str) -> None:
-        self._title = title
-        self.setAccessibleName(title)
+    def set_title(self, title: str, parent_title: str = "") -> None:
+        self._title = join_titles(parent_title, title)
+        self._ending = self._title[len(parent_title):] if self._title != title else ""
+        self.setAccessibleName(self._title)
         self._fit_title()
 
     def resizeEvent(self, event: Any) -> None:
@@ -300,7 +317,14 @@ class _DeckTitleLabel(QLabel):
     def _fit_title(self) -> None:
         # Leave room for rounding when Qt switches fonts for Japanese text.
         width = max(0, self.contentsRect().width() - 3)
-        text = self.fontMetrics().elidedText(self._title, _ELIDE_RIGHT, width)
+        metrics = self.fontMetrics()
+        text = metrics.elidedText(self._title, _ELIDE_RIGHT, width)
+        if self._ending and text != self._title:
+            # Shorten the parent title so the episode stays visible.
+            left = width - metrics.horizontalAdvance(self._ending)
+            if left > width // 4:
+                parent_title = self._title[: -len(self._ending)]
+                text = metrics.elidedText(parent_title, _ELIDE_RIGHT, left) + self._ending
         self.setText(text)
         self.setToolTip(self._title if text != self._title else "")
 
@@ -341,13 +365,13 @@ class _DeckRowWidget(QWidget):
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(6)
         title = deck.title_for(title_language) or f"Deck {deck.deck_id}"
-        self.title_label = _DeckTitleLabel(title)
+        self.title_label = _DeckTitleLabel(title, deck.parent_title_for(title_language))
         title_row.addWidget(self.title_label, 1)
 
         self.in_anki_badge = QLabel("In Anki")
         self.in_anki_badge.setTextFormat(_PLAIN_TEXT)
         self.in_anki_badge.setStyleSheet("font-size: 11px; font-weight: 600; color: #2f9e44;")
-        self.in_anki_badge.setVisible(in_anki)
+        hide_unless(self.in_anki_badge, in_anki)
         title_row.addWidget(self.in_anki_badge)
         text_col.addLayout(title_row)
 
@@ -360,10 +384,10 @@ class _DeckRowWidget(QWidget):
         if deck.children_deck_count > 0:
             sub_word = "subdeck" if deck.children_deck_count == 1 else "subdecks"
             meta_parts.append(f"{deck.children_deck_count} {sub_word}")
-        meta_label = QLabel(" · ".join(meta_parts))
-        meta_label.setTextFormat(_PLAIN_TEXT)
-        meta_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
-        text_col.addWidget(meta_label)
+        self.meta_label = _DeckTitleLabel(
+            " · ".join(meta_parts), style="font-size: 11px; color: palette(placeholder-text);"
+        )
+        text_col.addWidget(self.meta_label)
 
         if show_coverage:
             cov_row = QHBoxLayout()
@@ -382,10 +406,11 @@ class _DeckRowWidget(QWidget):
         layout.addLayout(text_col, 1)
 
     def set_title_language(self, title_language: str) -> None:
-        self.title_label.set_title(self._deck.title_for(title_language) or f"Deck {self._deck.deck_id}")
+        title = self._deck.title_for(title_language) or f"Deck {self._deck.deck_id}"
+        self.title_label.set_title(title, self._deck.parent_title_for(title_language))
 
     def set_cover_bytes(self, data: bytes) -> None:
-        pix = _scaled_pixmap(data, 38, 54)
+        pix = _scaled_pixmap(data, 38, 54, self.devicePixelRatioF())
         if pix is not None:
             self.cover_label.setText("")
             self.cover_label.setPixmap(pix)
@@ -403,6 +428,14 @@ def best_matching_deck_index(
     """Returns the index in ``decks`` whose name best matches ``target``, or 0."""
     if not decks:
         return 0
+    if target.parent_title_for("original"):
+        root = MediaDeck(
+            deck_id=0,
+            media_type=target.media_type,
+            original_title=target.parent_original_title,
+            romaji_title=target.parent_romaji_title,
+            english_title=target.parent_english_title,
+        )
     is_subdeck = root is not None and root.deck_id != target.deck_id
     strong_candidates: list[str] = []
     sub_only_candidates: list[str] = []
@@ -486,17 +519,14 @@ class _LinkDeckDialog(QDialog):
         if current_link_name:
             current = _wrap(f'Currently linked to: {current_link_name}')
             current.setTextFormat(_PLAIN_TEXT)
-            current.setSizePolicy(_POL_PREFERRED, _POL_MINIMUM)
             current.setStyleSheet("font-weight: 600;")
             layout.addWidget(current)
 
         prompt = _wrap(f'Pair "{jiten_label}" with an existing deck in Anki:')
         prompt.setTextFormat(_PLAIN_TEXT)
-        prompt.setSizePolicy(_POL_PREFERRED, _POL_MINIMUM)
         layout.addWidget(prompt)
 
-        self.deck_combo = QComboBox()
-        self.deck_combo.setMaxVisibleItems(20)
+        self.deck_combo = limit_list_height(QComboBox())
         for deck_id, deck_name in decks:
             self.deck_combo.addItem(deck_name, int(deck_id))
         if 0 <= initial_index < len(decks):
@@ -527,7 +557,6 @@ class _LinkDeckDialog(QDialog):
             )
         note = _wrap(note_text)
         note.setTextFormat(_PLAIN_TEXT)
-        note.setSizePolicy(_POL_PREFERRED, _POL_MINIMUM)
         note.setStyleSheet("color: palette(placeholder-text); padding: 2px 0;")
         layout.addWidget(note)
 
@@ -610,6 +639,7 @@ class ImporterDialog(QDialog):
         on_list_notetypes: Callable[[], list[tuple[int, str, list[str]]]] | None = None,
         on_save_notetype_map: Callable[[int, dict[str, str]], None] | None = None,
         on_notify: Callable[[str, int], None] | None = None,
+        on_check_plus: Callable[[Callable[[bool], None]], None] | None = None,
         initial_search: str = "",
         preferred_link_deck_id: int | None = None,
         preferred_link_deck_name: str = "",
@@ -637,6 +667,8 @@ class ImporterDialog(QDialog):
         self.on_list_notetypes = on_list_notetypes
         self.on_save_notetype_map = on_save_notetype_map
         self.on_notify = on_notify
+        self.on_check_plus = on_check_plus
+        self._has_plus = True  # Until Jiten says otherwise, so a failed check never locks anyone out.
         self._notetypes: list[tuple[int, str, list[str]]] = (
             list(on_list_notetypes()) if on_list_notetypes is not None else []
         )
@@ -696,6 +728,8 @@ class ImporterDialog(QDialog):
         self._desired_min_freq = self._options.min_frequency
         self._desired_max_freq = self._options.max_frequency
         self._desired_target_pct = self._options.target_percentage
+        self._desired_order = self._options.order
+        self._desired_list_order: int | None = None  # Word lists have their own orders.
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -722,6 +756,22 @@ class ImporterDialog(QDialog):
         if self.width() < self.minimumWidth():
             self.resize(self.minimumWidth(), self.height())
         self._load_decks()
+        self._check_plus()
+
+    def _check_plus(self) -> None:
+        if self.on_check_plus is not None:
+            self.on_check_plus(self._set_has_plus)
+
+    def _set_has_plus(self, has_plus: bool) -> None:
+        try:
+            if has_plus == self._has_plus:
+                return
+            self._has_plus = has_plus
+            self._rebuild_order_combo(self._selected_target)
+            self._options = self._read_options_from_widgets()
+            self._sync_strategy_visibility()
+        except RuntimeError:
+            pass  # The window was closed.
 
     def _in_link_mode(self) -> bool:
         return self._preferred_link_deck_id is not None and bool(self._preferred_link_deck_name)
@@ -838,8 +888,7 @@ class ImporterDialog(QDialog):
         self.search_edit.returnPressed.connect(self._on_search_enter)
         filter_row.addWidget(self.search_edit, 1)
 
-        self.media_combo = QComboBox()
-        self.media_combo.setMaxVisibleItems(20)
+        self.media_combo = limit_list_height(QComboBox())
         self.media_combo.addItem("All media", None)
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
             self.media_combo.addItem(mt_label, mt_id)
@@ -883,7 +932,7 @@ class ImporterDialog(QDialog):
         self.combined_list_btn.clicked.connect(self._select_combined_list)
         layout.addWidget(self.combined_list_btn)
 
-        self.deck_list = QListWidget()
+        self.deck_list = _DeckList()
         self.deck_list.setObjectName("jimp-list")
         self.deck_list.setHorizontalScrollBarPolicy(_HBAR_OFF)
         self.deck_list.currentRowChanged.connect(self._on_deck_row_selected)
@@ -892,6 +941,7 @@ class ImporterDialog(QDialog):
         self.list_status_label = _wrap("")
         self.list_status_label.setTextFormat(_PLAIN_TEXT)
         self.list_status_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
+        self.list_status_label.setContentsMargins(0, 0, 0, 3)  # macOS cuts off the last line without it.
         layout.addWidget(self.list_status_label)
 
         self.pager_widget = QWidget()
@@ -987,8 +1037,7 @@ class ImporterDialog(QDialog):
         sub_layout.addWidget(self.subdeck_title_label)
         sub_row = QHBoxLayout()
         sub_row.setSpacing(6)
-        self.subdeck_combo = QComboBox()
-        self.subdeck_combo.setMaxVisibleItems(20)
+        self.subdeck_combo = limit_list_height(QComboBox())
         self.subdeck_combo.currentIndexChanged.connect(self._on_subdeck_changed)
         sub_row.addWidget(self.subdeck_combo, 1)
         self.load_subdecks_btn = QPushButton("Load subdecks")
@@ -1022,8 +1071,8 @@ class ImporterDialog(QDialog):
         strat_layout.addLayout(mode_row)
 
         self.manual_panel = QWidget()
-        manual_form = QFormLayout(self.manual_panel)
-        manual_form.setContentsMargins(0, 0, 0, 0)
+        manual_form = form_layout(self.manual_panel)
+        manual_form.setContentsMargins(0, 0, 0, 4)
         manual_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.manual_type_combo = QComboBox()
         self.manual_type_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
@@ -1052,8 +1101,8 @@ class ImporterDialog(QDialog):
         strat_layout.addWidget(self.manual_panel)
 
         self.occ_panel = QWidget()
-        occ_form = QFormLayout(self.occ_panel)
-        occ_form.setContentsMargins(0, 0, 0, 0)
+        occ_form = form_layout(self.occ_panel)
+        occ_form.setContentsMargins(0, 0, 0, 4)
         occ_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.occ_op_combo = QComboBox()
         self.occ_op_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
@@ -1069,8 +1118,8 @@ class ImporterDialog(QDialog):
         strat_layout.addWidget(self.occ_panel)
 
         self.target_panel = QWidget()
-        target_form = QFormLayout(self.target_panel)
-        target_form.setContentsMargins(0, 0, 0, 0)
+        target_form = form_layout(self.target_panel)
+        target_form.setContentsMargins(0, 0, 0, 4)
         target_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.target_pct_spin = QDoubleSpinBox()
         self.target_pct_spin.setRange(1.0, 100.0)
@@ -1085,7 +1134,7 @@ class ImporterDialog(QDialog):
         target_form.addRow(self.start_from_known_check)
         strat_layout.addWidget(self.target_panel)
 
-        order_form = QFormLayout()
+        order_form = form_layout()
         order_form.setContentsMargins(0, 0, 0, 0)
         order_form.setFieldGrowthPolicy(_FIELDS_AT_HINT)
         self.order_combo = QComboBox()
@@ -1096,8 +1145,7 @@ class ImporterDialog(QDialog):
         order_form.addRow("Card order", self.order_combo)
 
         self._freq_source_label = QLabel("Frequency source")
-        self.freq_source_combo = QComboBox()
-        self.freq_source_combo.setMaxVisibleItems(20)
+        self.freq_source_combo = limit_list_height(QComboBox())
         self.freq_source_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         self.freq_source_combo.addItem("Global", None)
         for mt_id, mt_label in MEDIA_TYPE_LABELS.items():
@@ -1112,7 +1160,7 @@ class ImporterDialog(QDialog):
         opt_group.setObjectName("jimp-group")
         self._opt_group = opt_group
         opt_layout = QVBoxLayout(opt_group)
-        opt_layout.setSpacing(4)
+        opt_layout.setSpacing(7)  # macOS checkboxes have no space of their own.
 
         self.exclude_kana_check = QCheckBox("Exclude kana-only words")
         self.exclude_kana_check.toggled.connect(self._on_option_changed)
@@ -1169,8 +1217,7 @@ class ImporterDialog(QDialog):
         nt_row.setContentsMargins(0, 0, 0, 0)
         nt_row.setSpacing(6)
         nt_row.addWidget(QLabel("Note type:"))
-        self.notetype_combo = QComboBox()
-        self.notetype_combo.setMaxVisibleItems(20)
+        self.notetype_combo = limit_list_height(QComboBox())
         self.notetype_combo.setSizeAdjustPolicy(_ADJUST_TO_CONTENTS)
         self.notetype_combo.setMinimumWidth(140)
         self.notetype_combo.setMaximumWidth(260)
@@ -1195,7 +1242,7 @@ class ImporterDialog(QDialog):
         self.notetype_hint_label.setTextFormat(_PLAIN_TEXT)
         self.notetype_hint_label.setStyleSheet("font-size: 11px; color: palette(placeholder-text);")
         nt_outer.addWidget(self.notetype_hint_label)
-        self._notetype_box.setVisible(custom_notetypes_shown > 0)
+        hide_unless(self._notetype_box, custom_notetypes_shown > 0)
         self._sync_notetype_controls()
         dest_layout.addWidget(self._notetype_box)
 
@@ -1203,7 +1250,7 @@ class ImporterDialog(QDialog):
         self.add_sync_check.setToolTip(
             "Automatically add this deck to Jiten Sync after importing."
         )
-        self.add_sync_check.setVisible(self.settings.sync_enabled)
+        hide_unless(self.add_sync_check, self.settings.sync_enabled)
         dest_layout.addWidget(self.add_sync_check)
         body_layout.addWidget(dest_group)
 
@@ -1227,7 +1274,7 @@ class ImporterDialog(QDialog):
         self.link_btn.setAutoDefault(False)
         self.link_btn.setToolTip(self._default_link_tooltip())
         self.link_btn.clicked.connect(self._link_clicked)
-        self.link_btn.setVisible(self.on_link_deck is not None and self.on_list_anki_decks is not None)
+        hide_unless(self.link_btn, self.on_link_deck is not None and self.on_list_anki_decks is not None)
         footer_row.addWidget(self.link_btn)
 
         self.import_btn = QPushButton("Import deck")
@@ -1258,20 +1305,23 @@ class ImporterDialog(QDialog):
         self._rebuild_subdeck_combo()
         target = self._selected_target
         if target is not None:
-            root_deck = self._selected_root or target
-            primary_title = target.title_for(title_lang) or f"Deck {target.deck_id}"
-            secondary_title = target.secondary_title_for(title_lang)
-            if target.deck_id != root_deck.deck_id:
-                root_title = root_deck.title_for(title_lang)
-                self.detail_title.setText(primary_title)
-                self.detail_subtitle.setText(f"{root_title} · {target.media_label}")
-                self.detail_subtitle.setVisible(True)
-            else:
-                self.detail_title.setText(primary_title)
-                sub_text = target.media_label if target.media_list_status is not None else secondary_title
-                self.detail_subtitle.setText(sub_text)
-                self.detail_subtitle.setVisible(bool(sub_text))
+            self._show_detail_titles(target)
             self._update_destination_preview()
+
+    def _show_detail_titles(self, target: MediaDeck) -> None:
+        title_lang = self._effective_title_language()
+        root_deck = self._selected_root or target
+        title = target.full_title_for(title_lang)
+        if target.deck_id != root_deck.deck_id:
+            title = join_titles(root_deck.title_for(title_lang), target.title_for(title_lang))
+            subtitle = root_deck.secondary_title_for(title_lang)
+        elif target.media_list_status is not None:
+            subtitle = target.media_label
+        else:
+            subtitle = target.secondary_title_for(title_lang)
+        self.detail_title.setText(title or f"Deck {target.deck_id}")
+        self.detail_subtitle.setText(subtitle)
+        self.detail_subtitle.setVisible(bool(subtitle))
 
     def set_preview_title_language(self, title_language: str | None) -> None:
         """Previews Media titles language live across deck rows, subdecks, and detail pane."""
@@ -1288,6 +1338,8 @@ class ImporterDialog(QDialog):
         self.settings = settings
         self._apply_settings_to_ui()
         if prev_key != settings.account_key_id:
+            self._has_plus = True
+            self._check_plus()
             self._clear_selection()
             self._offset = 0
             self._load_decks(offset=0)
@@ -1588,7 +1640,7 @@ class ImporterDialog(QDialog):
                 return
             try:
                 if self._selected_target is not None and self._selected_target.deck_id == target_deck_id:
-                    pix = _scaled_pixmap(data, 56, 78)
+                    pix = _scaled_pixmap(data, 56, 78, self.devicePixelRatioF())
                     if pix is not None:
                         self.detail_cover.setText("")
                         self.detail_cover.setPixmap(pix)
@@ -1788,20 +1840,8 @@ class ImporterDialog(QDialog):
         self.empty_detail_label.setVisible(False)
         self.detail_scroll.setVisible(True)
 
-        title_lang = self._effective_title_language()
         root_deck = self._selected_root or target
-        primary_title = target.title_for(title_lang) or f"Deck {target.deck_id}"
-        secondary_title = target.secondary_title_for(title_lang)
-        if target.deck_id != root_deck.deck_id:
-            root_title = root_deck.title_for(title_lang)
-            self.detail_title.setText(primary_title)
-            self.detail_subtitle.setText(f"{root_title} · {target.media_label}")
-            self.detail_subtitle.setVisible(True)
-        else:
-            self.detail_title.setText(primary_title)
-            sub_text = target.media_label if target.media_list_status is not None else secondary_title
-            self.detail_subtitle.setText(sub_text)
-            self.detail_subtitle.setVisible(bool(sub_text))
+        self._show_detail_titles(target)
 
         if target.media_list_status is not None:
             stats_parts: list[str] = []
@@ -1904,7 +1944,7 @@ class ImporterDialog(QDialog):
             target.media_list_status is None
             and (target.study_deck_id is None or target.study_deck_type == STUDY_DECK_TYPE_MEDIA)
         )
-        prev_order = int(self.order_combo.currentData() or ORDER_DECK_FREQ)
+        wanted = self._desired_order
         if is_static:
             items: list[tuple[int, str]] = [
                 (ORDER_IMPORT_ORDER, "Smart order" if is_smart else "Import order"),
@@ -1926,11 +1966,16 @@ class ImporterDialog(QDialog):
         self.order_combo.clear()
         for oid, olabel in items:
             self.order_combo.addItem(olabel, oid)
-        if is_static and prev_order in (ORDER_DECK_FREQ, ORDER_CHRONOLOGICAL, ORDER_SENTENCE_UNLOCK):
-            target_order = ORDER_IMPORT_ORDER
-        else:
-            target_order = prev_order
-        idx = self.order_combo.findData(target_order)
+        unlock_idx = self.order_combo.findData(ORDER_SENTENCE_UNLOCK)
+        if unlock_idx >= 0 and not self._has_plus:
+            self.order_combo.model().item(unlock_idx).setEnabled(False)
+            if wanted == ORDER_SENTENCE_UNLOCK:
+                wanted = ORDER_DECK_FREQ
+        if is_static and self._desired_list_order is not None:
+            wanted = self._desired_list_order
+        elif is_static and wanted in (ORDER_DECK_FREQ, ORDER_CHRONOLOGICAL, ORDER_SENTENCE_UNLOCK):
+            wanted = ORDER_IMPORT_ORDER
+        idx = self.order_combo.findData(wanted)
         self.order_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.order_combo.blockSignals(False)
 
@@ -1998,6 +2043,11 @@ class ImporterDialog(QDialog):
     def _on_order_changed(self) -> None:
         if self._updating_controls:
             return
+        order = int(self.order_combo.currentData() or ORDER_DECK_FREQ)
+        if self.order_combo.findData(ORDER_IMPORT_ORDER) >= 0:
+            self._desired_list_order = order
+        else:
+            self._desired_order = order
         self._sync_strategy_visibility()
         self._on_option_changed()
 
@@ -2068,6 +2118,8 @@ class ImporterDialog(QDialog):
             and self._selected_target.deck_id != self._selected_root.deck_id
         ):
             return self._selected_root.title_for(self._effective_title_language())
+        if self._selected_target is not None:
+            return self._selected_target.parent_title_for(self._effective_title_language())
         return ""
 
     def _desired_deck_name(self) -> str:
@@ -2445,10 +2497,12 @@ class ImporterDialog(QDialog):
         layout.setSpacing(12)
         can_update = bool(self.on_open_update is not None and self.settings.importer.enable_deck_updates)
         detail = (
-            "Importing it again will create duplicate cards. You can update your existing deck instead."
-            if can_update
-            else "Importing it again will create duplicate cards."
+            "Importing again creates a duplicate deck with the options you chose here. "
+            "Later updates will go to that deck instead."
         )
+        if can_update:
+            saved = " with its saved options" if getattr(existing_link, "download_payload", None) else ""
+            detail = f"Updating adds new words to the existing deck{saved}.\n\n{detail}"
         layout.addWidget(_wrap(f'"{title}" is already linked to "{anki_name}" in Anki.\n\n{detail}'))
         choice = ["cancel"]
         row = QHBoxLayout()
@@ -2457,7 +2511,7 @@ class ImporterDialog(QDialog):
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(dlg.reject)
         row.addWidget(cancel_btn)
-        import_btn = QPushButton("Import anyway")
+        import_btn = QPushButton("Import duplicate deck")
         import_btn.setAutoDefault(False)
 
         def pick_import() -> None:
@@ -2587,12 +2641,12 @@ class ImporterDialog(QDialog):
         study_id = self._selected_target.study_deck_id
         list_status = self._selected_target.media_list_status
         linkable = self._is_target_linkable()
-        nt_kwargs: dict[str, Any] = {}
+        extra: dict[str, Any] = {}
+        if existing_link is not None:
+            extra["separate_deck"] = True
         if self._uses_custom_notetype():
-            nt_kwargs = {
-                "target_notetype_id": self._selected_notetype_id,
-                "custom_field_map": dict(self._selected_field_map),
-            }
+            extra["target_notetype_id"] = self._selected_notetype_id
+            extra["custom_field_map"] = dict(self._selected_field_map)
         if list_status is not None:
             self.on_import(
                 self._selected_target.deck_id,
@@ -2606,7 +2660,7 @@ class ImporterDialog(QDialog):
                 on_done,
                 media_list_status=list_status,
                 link_media_deck=False,
-                **nt_kwargs,
+                **extra,
             )
         elif study_id is not None:
             self.on_import(
@@ -2624,7 +2678,7 @@ class ImporterDialog(QDialog):
                 unique_word_count=self._selected_target.unique_word_count,
                 word_count=self._selected_target.word_count,
                 children_deck_count=self._selected_target.children_deck_count,
-                **nt_kwargs,
+                **extra,
             )
         else:
             self.on_import(
@@ -2640,7 +2694,7 @@ class ImporterDialog(QDialog):
                 unique_word_count=self._selected_target.unique_word_count,
                 word_count=self._selected_target.word_count,
                 children_deck_count=self._selected_target.children_deck_count,
-                **nt_kwargs,
+                **extra,
             )
 
     def _sync_notetype_controls(self) -> None:

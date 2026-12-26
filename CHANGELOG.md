@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.4
+
+- Reorder new cards by fewest unknown words (i+1) in your own sentences.
+- Show the anime or series name and cover for episodes in Study Decks, and include the name in the imported deck's name.
+- Fix macOS layout and window focus issues across dialogs, and show sharp covers on high resolution screens.
+- Various other bug fixes and minor UI improvements.
+
 ## 1.0.3
 
 - Deck updates now place newly added words in Jiten's order (leaving your next 50 new words in place) unless you've reordered the deck yourself.
