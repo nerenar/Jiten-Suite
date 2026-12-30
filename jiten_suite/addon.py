@@ -1257,6 +1257,11 @@ def setup(mw: Any) -> None:
             if _importer is not None
             else None
         ),
+        on_unlink_anki_deck=lambda anki_did: (
+            _importer.confirm_and_unlink(anki_did)
+            if _importer is not None
+            else None
+        ),
         on_link_anki_deck=lambda anki_did: (
             _importer.open_importer_for_link(anki_did)
             if _importer is not None

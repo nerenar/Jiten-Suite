@@ -24,13 +24,14 @@ from ..client import (
 from ..covers import CoverCache
 from ..coverage.cache import utc_now_iso
 from ..imported_decks import ImportedDeckLink, ImportedDeckStore, merge_imported_note_tracking
-from ..settings import Settings
+from ..settings import DeckSync, Settings
 from .cache import RateLimiter, SessionCache
-from .field_map import list_anki_notetypes
+from .field_map import is_default_jiten_notetype, list_anki_notetypes
 from .importer import (
     ImportResult,
     _clean_deck_segment,
     _destination_deck_name,
+    build_note_type_mapping,
     import_apkg_into_collection,
     query_new_card_note_order,
     register_deck_with_sync,
@@ -916,6 +917,46 @@ class ImporterController:
             return self._unlink_anki_deck(link.anki_deck_id)
         return self._unlink_existing_deck(link.jiten_deck_id)
 
+    def confirm_and_unlink(self, anki_deck_id: int) -> None:
+        """Unlinks a deck from its gear menu, after asking."""
+        col = getattr(self.mw, "col", None)
+        if col is None or self.imported_store is None or self.get_profile_name is None or self.anki_closing():
+            return
+        if self.is_operation_inflight():
+            self._notify_unlink("Another Jiten deck import or update is already running.")
+            return
+        profile = self.get_profile_name()
+        link = self.imported_store.find_by_anki_deck(profile, int(anki_deck_id), col)
+        if link is None:
+            return
+        from .update_ui import confirm_unlink
+
+        gen = self.get_profile_gen()
+        settings = self.get_settings()
+        accepted = confirm_unlink(
+            self.mw, link, coverage_enabled=settings.coverage.enabled,
+            updates_enabled=settings.importer.enable_deck_updates, in_sync=self.is_in_sync(anki_deck_id))
+        if not accepted or gen != self.get_profile_gen() or self.anki_closing():
+            return
+        if not self.imported_store.is_linked(profile, link):
+            self._notify_unlink("This deck's link to Jiten has changed. Nothing was unlinked.")
+            return
+        _ok, message = self.unlink_link(link)
+        self._notify_unlink(message)
+
+    def _notify_unlink(self, message: str) -> None:
+        if self.notify is not None:
+            self.notify(message, 4000)
+
+    def _after_unlink(self) -> None:
+        if self.on_deck_unlinked is not None:
+            self.on_deck_unlinked()
+        if self._dialog is not None:
+            try:
+                self._dialog.refresh_links()
+            except RuntimeError:
+                self._dialog = None
+
     def _unlink_existing_deck(self, jiten_deck_id: int) -> tuple[bool, str]:
         if self.imported_store is None or self.get_profile_name is None:
             return False, "Could not remove deck link."
@@ -925,8 +966,7 @@ class ImporterController:
             return False, f"Could not remove deck link: {error}"
         if not removed:
             return False, "This deck is not currently linked."
-        if self.on_deck_unlinked is not None:
-            self.on_deck_unlinked()
+        self._after_unlink()
         return True, "Unlinked from Jiten."
 
     def _unlink_anki_deck(self, anki_deck_id: int) -> tuple[bool, str]:
@@ -938,8 +978,7 @@ class ImporterController:
             return False, f"Could not remove deck link: {error}"
         if not removed:
             return False, "This deck is not currently linked."
-        if self.on_deck_unlinked is not None:
-            self.on_deck_unlinked()
+        self._after_unlink()
         return True, "Unlinked from Jiten."
 
     def _link_existing_deck(
@@ -984,7 +1023,80 @@ class ImporterController:
             return True, f"Linked to {anki_deck_name}. Enable the In Anki tab in Coverage settings to show it."
         if not settings.api_key:
             return True, f"Linked to {anki_deck_name}. Add a Jiten API key in Settings to load coverage."
-        return True, f"Linked to {anki_deck_name}. Added to Jiten Coverage (In Anki)."
+        return True, f"Linked to {anki_deck_name}. Added to Jiten Coverage."
+
+    def is_in_sync(self, anki_deck_id: int) -> bool:
+        """Whether Jiten Sync is on and syncs at least some of the deck's cards, itself or through a parent."""
+        from ..sync.collect import syncs_some_cards
+
+        col = getattr(self.mw, "col", None)
+        settings = self.get_settings()
+        return col is not None and settings.sync_enabled and syncs_some_cards(col, int(anki_deck_id), settings.decks)
+
+    def _sync_state(self, anki_deck_id: int) -> str:
+        """Whether a deck can be added to Jiten Sync: "available", "synced", or "" if Sync is off."""
+        col = getattr(self.mw, "col", None)
+        settings = self.get_settings()
+        if col is None or not settings.sync_enabled:
+            return ""
+        from ..sync.collect import unsynced_note_types
+
+        covered = self.is_in_sync(anki_deck_id)
+        return "synced" if covered and not unsynced_note_types(col, int(anki_deck_id), settings.decks) else "available"
+
+    def _add_linked_deck_to_sync(self, anki_deck_id: int, parent: Any) -> str:
+        """Adds a linked deck to Jiten Sync, asking for the fields unless it only has Jiten's own note type.
+
+        If a synced deck already contains it, only the note types that don't sync yet are added. They're never added
+        to a parent deck, since that would start syncing its other subdecks too.
+        """
+        from ..sync.collect import unsynced_note_types
+        from ..sync.ui import DeckDialog
+
+        col = getattr(self.mw, "col", None)
+        if col is None or self._sync_state(anki_deck_id) != "available":
+            return ""
+        decks = self.get_settings().decks
+        note_types = unsynced_note_types(col, int(anki_deck_id), decks)
+        if not note_types:
+            return "Not added to Jiten Sync, because the deck has no cards yet."
+        if all(is_default_jiten_notetype(name) for _mid, name, _count in note_types):
+            mappings = {int(mid): build_note_type_mapping(col, int(mid)) for mid, _name, _count in note_types}
+            chosen = DeckSync(
+                deck_id=int(anki_deck_id),
+                deck_name=str(col.decks.name(int(anki_deck_id))),
+                note_types={mid: mapped for mid, mapped in mappings.items() if mapped is not None},
+            )
+            if not chosen.note_types:
+                return "Not added to Jiten Sync."
+        else:
+            gen = self.get_profile_gen()
+            names = [col.decks.name_if_exists(deck.deck_id) or deck.deck_name for deck in decks]
+            dialog = DeckDialog(
+                parent, col, None, set(), existing_names=names, only_deck_id=int(anki_deck_id),
+                only_note_types={int(mid) for mid, _name, _count in note_types})
+            accepted = dialog.exec()
+            if gen != self.get_profile_gen() or self.anki_closing():
+                return ""
+            chosen = dialog.result_deck if accepted else None
+            if chosen is None:
+                return "Not added to Jiten Sync."
+            if self._sync_state(anki_deck_id) != "available":
+                return ""
+        self._saving_from_dialog = True
+        try:
+            settings = self.get_settings()
+            own = next((deck for deck in settings.decks if deck.deck_id == chosen.deck_id), None)
+            if own is not None:
+                own.note_types = {**own.note_types, **chosen.note_types}
+            else:
+                settings.decks.append(chosen)
+            self.save_settings(settings)
+        except Exception as error:
+            return f"Could not save to Jiten Sync: {error}"
+        finally:
+            self._saving_from_dialog = False
+        return "Added to Jiten Sync. Run Jiten Sync to preview the changes."
 
     def open_importer(
         self,
@@ -1034,6 +1146,8 @@ class ImporterController:
             on_list_anki_decks=self._list_anki_decks,
             on_link_deck=self._link_existing_deck,
             on_unlink_deck=self._unlink_existing_deck,
+            on_get_sync_state=self._sync_state,
+            on_add_to_sync=self._add_linked_deck_to_sync,
             on_get_link=self._get_link_for_jiten_deck,
             on_get_study_link=self._get_link_for_study_deck,
             on_open_update=self._open_update_from_importer,

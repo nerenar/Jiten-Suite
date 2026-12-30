@@ -44,6 +44,22 @@ class SentenceOrderTests(unittest.TestCase):
         items = [_sentence(w1=900), _sentence(w2=20), _sentence(w3=0), _sentence(w4=900)]
         self.assertEqual([i for i, _ in self._order(items)], [1, 0, 3, 2])  # Unranked words come last.
 
+    def test_sentences_without_unknown_words_go_by_their_rarest_word(self):
+        def word(word_id, rank, state, types=("noun",)):
+            return {"wordId": word_id, "readingIndex": 0, "partsOfSpeech": list(types), "knownState": [state],
+                    "frequencyRank": rank, "spelling": str(word_id)}
+
+        vocab = [word(1, 900, 2), word(2, 20, 2), word(3, 0, 2), word(4, 300, 0), word(5, 99_999, 2, ["particle"])]
+        sentences = {"猫": [3], "犬": [1, 2], "鳥": [2, 5], "魚": [2, 4], "牛": [4], "馬": [5]}
+        client = SimpleNamespace(parse_sentences=lambda batch: {"vocabulary": vocab, "tokens": [
+            [{"wordId": w, "readingIndex": 0} for w in sentences[text]] for text in batch]})
+        found = find_unknown_words(client, sentences)
+        names = list(sentences)
+        places = order_sentences([found[name] for name in names])
+        # 魚 needs word 4 (rank 300). 牛 then has nothing unknown left.
+        self.assertEqual([(names[p.index], p.unknown_count) for p in places],
+                         [("馬", 0), ("鳥", 0), ("犬", 0), ("猫", 0), ("魚", 1), ("牛", 0)])
+
     def test_words_from_earlier_cards_count_as_known(self):
         items = [_sentence(w1=10, w2=20), _sentence(w1=10), _sentence(w3=500)]
         self.assertEqual(self._order(items), [(1, 1), (0, 1), (2, 1)])
@@ -231,14 +247,45 @@ class SentenceReorderTests(unittest.TestCase):
         self.assertTrue(ok, plan)
         self.assertEqual([item.card_id for item in plan.ordered], easy + one + hard + none)
         self.assertEqual([item.detail for item in plan.ordered[::2]],
-                         ["i+0", "i+1: 猫", "i+2: 犬、鳥", "no sentence"])
-        self.assertEqual(plan.summary, "As you reach each card: i+0: 2 · i+1: 2 · i+2 or more: 2 · No sentence: 2")
+                         ["i+0", "i+1: 猫", "i+2: 犬、鳥", "empty field"])
+        self.assertEqual(plan.summary, "As you reach each card: i+0: 2 · i+1: 2 · i+2 or more: 2 · Not sorted: 2 (empty field)")
         self.assertEqual(self._order(), before)  # A preview changes nothing.
 
         self.assertEqual(self.ctrl._apply_reorder_plan(plan).repositioned_count, 8)
         self.assertEqual(self._order(), easy + one + hard + none)
         self.col.undo()
         self.assertEqual(self._order(), before)
+
+    def test_cards_that_cannot_be_sorted_say_why(self):
+        model = self._note_type("Mined", ["Key", "Word", "Sentence"])
+        other = self._note_type("Other", ["Word", "Example"])
+        cards = [
+            self._add(model, "1", "飛蝗", "ばった。"),
+            self._add(model, "2", "<b>空欄</b>", '<img src="a.jpg">[sound:a.mp3]'),
+            self._add(model, "3", "apple", ""),
+            self._add(model, "4", "林檎", "I ate 100."),
+            self._add(model, "5", "長文", "猫" * 1001),
+            self._add(other, "別", "猫がいる"),
+        ]
+        easy = self._add(model, "6", "人", "人")
+        ok, plan = self._preview()
+        self.assertTrue(ok, plan)
+        self.assertEqual([item.card_id for item in plan.ordered], easy + sum(cards, []))
+        self.assertEqual([(item.word[:12], item.detail) for item in plan.ordered], [
+            ("人", "i+0"),
+            ("ばった。", "no words found by Jiten"),
+            ("空欄", "empty field"),
+            ("3", "empty field"),
+            ("I ate 100.", "no Japanese"),
+            ("猫" * 12, "too long"),
+            ("別", 'no "Sentence" field'),
+        ])
+        self.assertTrue(plan.summary.endswith(
+            "i+2 or more: 0 · Not sorted: 6 (2 empty field, 1 no words found by Jiten, 1 no Japanese, 1 too long, "
+            '1 no "Sentence" field)'), plan.summary)
+        self.assertEqual(plan.unmatched_reasons, {
+            "empty field": 2, "no words found by Jiten": 1, "no Japanese": 1, "too long": 1, 'no "Sentence" field': 1})
+        self.assertEqual(sorted(self.requests[0]), ["ばった。", "人"])  # Labels and unusable text are never sent.
 
     def test_preview_explains_a_start_without_i_plus_one_sentences(self):
         model = self._note_type("Mined", ["Word", "Sentence"])
@@ -321,6 +368,17 @@ class SentenceReorderTests(unittest.TestCase):
         self.assertEqual(self.ctrl._saved_sentence_field(2), "")
         self.ctrl.get_profile_name = lambda: "User 2"
         self.assertEqual(self.ctrl._saved_sentence_field(1), "")
+
+    def test_sort_order_is_saved_per_profile(self):
+        path = os.path.join(self._tmp.name, "state.sqlite")
+        self.assertEqual(self.ctrl._saved_reorder_order(), {})  # No store.
+        self.ctrl.store = SnapshotStore(path)
+        self.ctrl._save_reorder_order("sort", "sentence")
+        self.ctrl._save_reorder_order("source", "media:1")
+        self.ctrl.store = SnapshotStore(path)  # After a restart.
+        self.assertEqual(self.ctrl._saved_reorder_order(), {"sort": "sentence", "source": "media:1"})
+        self.ctrl.get_profile_name = lambda: "User 2"
+        self.assertEqual(self.ctrl._saved_reorder_order(), {})
 
     def test_preselects_the_sentence_field_only_when_it_is_certain(self):
         from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore

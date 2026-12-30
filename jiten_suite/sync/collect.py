@@ -11,7 +11,7 @@ from . import mapping
 from .furigana import furigana_to_reading, word_from_field
 from ..anki_helpers import safe_deck_and_child_ids
 from ..card_info.extract import extract_jiten_word_id
-from ..settings import NoteTypeMapping, Settings
+from ..settings import DeckSync, NoteTypeMapping, Settings
 from .snapshot import content_hash, signature
 
 _RATED = "r.ease between 1 and 4 and not (r.type = 3 and r.factor = 0)"
@@ -200,6 +200,40 @@ def note_types_in_deck(col: Any, deck_id: int) -> list[tuple[int, str, int]]:
         if model:
             result.append((mid, model["name"], count))
     return sorted(result, key=lambda r: -r[2])
+
+
+def unsynced_note_types(col: Any, deck_id: int, decks: list[DeckSync]) -> list[tuple[int, str, int]]:
+    """The note types from note_types_in_deck that Sync would skip some cards of, because it has no fields for them.
+
+    If the deck isn't inside a synced one, that's all of them, even if some of its subdecks are synced.
+    """
+    found = note_types_in_deck(col, deck_id)
+    if not any(deck_id in safe_deck_and_child_ids(col, deck.deck_id) for deck in decks):
+        return found
+    skipped = {mid for mid, synced in _note_type_coverage(col, deck_id, decks) if not synced}
+    return [item for item in found if item[0] in skipped]
+
+
+def syncs_some_cards(col: Any, deck_id: int, decks: list[DeckSync]) -> bool:
+    """Whether the deck is inside a synced one that has fields for at least some of its cards. An empty deck counts."""
+    if not any(deck_id in safe_deck_and_child_ids(col, deck.deck_id) for deck in decks):
+        return False
+    coverage = _note_type_coverage(col, deck_id, decks)
+    return not coverage or any(synced for _mid, synced in coverage)
+
+
+def _note_type_coverage(col: Any, deck_id: int, decks: list[DeckSync]) -> list[tuple[int, bool]]:
+    """Each note type in each of the deck's subdecks, and whether Sync has fields for it there."""
+    synced = [(safe_deck_and_child_ids(col, deck.deck_id), deck.note_types) for deck in decks]
+    deck_ids = _ids(col.decks.deck_and_child_ids(deck_id))
+    rows = col.db.all(
+        "select distinct c.did, c.odid, n.mid from cards c join notes n on n.id = c.nid"
+        f" where c.did in {deck_ids} or c.odid in {deck_ids}"
+    )
+    return [
+        (mid, any(mid in types and (did in ids or odid in ids) for ids, types in synced))
+        for did, odid, mid in rows
+    ]
 
 
 def sample_notes(col: Any, deck_id: int, mid: int, limit: int = 30) -> list[list[str]]:

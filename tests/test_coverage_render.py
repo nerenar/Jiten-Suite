@@ -560,6 +560,64 @@ class CoverageRenderTests(unittest.TestCase):
             self.assertEqual([did for did, _d in received[0]], [77])
             self.assertEqual(received[0][0][1].unique_word_count, 125)
 
+    def test_decks_shown_above_25_loads_that_many(self) -> None:
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from jiten_suite.client import DeckPage
+        from jiten_suite.coverage.cache import CacheStore
+        from jiten_suite.coverage.controller import CoverageController
+        from jiten_suite.covers import CoverCache
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = CacheStore(os.path.join(tmpdir, "cache"))
+            saved = Settings(api_key="ak_x", setup_done=True)
+            saved.coverage.default_tab = "ongoing"
+            saved.coverage.show_thumbnails = False
+            limits: list[int] = []
+
+            class FakeClient:
+                def __init__(self, *_a, **_k) -> None:
+                    pass
+
+                def media_decks(self, *, limit, **_k):
+                    limits.append(limit)
+                    decks = [MediaDeck(deck_id=i, media_type=1, original_title=f"D{i}") for i in range(1, limit + 1)]
+                    return DeckPage(decks=decks, total_items=60, page_size=limit, offset=0)
+
+                def known_word_amounts(self):
+                    return None
+
+            ctrl = CoverageController(
+                mw=SimpleNamespace(state="review", col=None),
+                cache_store=store,
+                cover_cache=CoverCache(os.path.join(tmpdir, "covers")),
+                get_settings=lambda: saved,
+                save_settings=lambda _s: None,
+                get_profile_name=lambda: "User 1",
+                get_profile_gen=lambda: 1,
+                anki_closing=lambda: False,
+                open_settings=lambda: None,
+                notify=lambda *_a: None,
+                schedule=lambda *_a: None,
+                run_background=lambda work, ok, _fail: ok(work()),
+                on_status_changed=lambda: None,
+            )
+            with mock.patch("jiten_suite.coverage.controller.JitenClient", FakeClient):
+                ctrl.refresh(force=True)
+                self.assertEqual(limits, [25])
+                for shown, expected in ((20, [25]), (40, [25, 40]), (50, [25, 40, 50])):
+                    previous = Settings.from_config(saved.to_config())
+                    saved.coverage.max_decks = shown
+                    ctrl.on_settings_saved(previous, saved)
+                    self.assertEqual(limits, expected)
+                # Expanding the list never asks for more than Jiten sends at once.
+                ctrl._extra_visible = 30
+                ctrl.refresh(force=True)
+                self.assertEqual(limits[-1], 50)
+
     def test_in_anki_sentence_summary_enrichment_skips_manga_and_stops_on_403(self) -> None:
         from jiten_suite.client import JitenClient, JitenError
         from jiten_suite.coverage.controller import CoverageController

@@ -85,6 +85,17 @@ def _guess_template(fronts: dict[int, list[str]], word_field: str) -> int:
     return min(fronts) if fronts else 0
 
 
+def _known_fields(note_type_name: str, fields: list[str]) -> NoteTypeMapping | None:
+    """The fields of Jiten's own note type, or None for any other note type."""
+    from ..importer.field_map import is_default_jiten_notetype
+
+    word, reading = "Expression", "ExpressionReading"
+    if not is_default_jiten_notetype(note_type_name) or word not in fields or reading not in fields:
+        return None
+    return NoteTypeMapping(mid=0, name=note_type_name, word_field=word, reading_field=reading,
+                           template_ord=0, template_name="")
+
+
 def _first_value(samples: list[list[str]], index: int, clean: Callable[[str], str]) -> str:
     for values in samples:
         if index < len(values):
@@ -113,9 +124,14 @@ class DeckDialog(QDialog):
         existing: DeckSync | None,
         taken_deck_ids: set[int],
         existing_names: list[str] | None = None,
+        only_deck_id: int | None = None,
+        only_note_types: set[int] | None = None,
     ):
+        """`only_deck_id` and `only_note_types` are for a deck that's being linked, so it can't be swapped for another."""
         super().__init__(parent)
         self.col = col
+        self._only_deck_id = only_deck_id
+        self._only_note_types = only_note_types
         self.existing = existing
         self._existing_names = existing_names or []
         self.result_deck: DeckSync | None = None
@@ -128,9 +144,10 @@ class DeckDialog(QDialog):
         form = form_layout()
         self.deck_combo = fit_combo(QComboBox())
         for d in col.decks.all_names_and_ids(skip_empty_default=True, include_filtered=False):
-            if d.id in taken_deck_ids:
+            if d.id in taken_deck_ids or (only_deck_id is not None and d.id != only_deck_id):
                 continue
             self.deck_combo.addItem(d.name, d.id)
+        self.deck_combo.setEnabled(only_deck_id is None)
         if existing is not None:
             index = self.deck_combo.findData(existing.deck_id)
             if index >= 0:
@@ -171,7 +188,11 @@ class DeckDialog(QDialog):
         parent_hit = next((p for p in self._existing_names if deck_name.startswith(p + "::")), None)
         child_hits = [c for c in self._existing_names if c.startswith(deck_name + "::")]
         if parent_hit:
-            self.overlap_label.setText(f"Already included under parent deck “{parent_hit}”.")
+            self.overlap_label.setText(
+                f"“{parent_hit}” is already in Jiten Sync, but has no fields for these cards."
+                if self._only_deck_id is not None
+                else f"Already included under parent deck “{parent_hit}”."
+            )
             self.overlap_label.show()
         elif child_hits:
             if len(child_hits) == 1:
@@ -186,7 +207,7 @@ class DeckDialog(QDialog):
 
     def _build_note_type_box(
         self, deck_id: int, mid: int, name: str, count: int, model: dict, fields: list[str],
-        prior: NoteTypeMapping | None,
+        prior: NoteTypeMapping | None, new_deck: bool,
     ) -> tuple[QGroupBox, dict, list[str]]:
         samples = collect.sample_notes(self.col, deck_id, mid)
         stale: list[str] = []
@@ -201,11 +222,12 @@ class DeckDialog(QDialog):
                     fallback = model["tmpls"][0]["name"]
                     stale.append(f"{name}: saved card type \"{prior.template_name}\" was removed. Will use \"{fallback}\".")
 
+        known = prior or _known_fields(name, fields)
         box = QGroupBox()
         box_layout = QVBoxLayout(box)
         header = QHBoxLayout()
         check = QCheckBox(name.replace("&", "&&"))
-        check.setChecked(prior is not None)
+        check.setChecked(prior is not None or (new_deck and known is not None))
         font = check.font()
         font.setBold(True)
         check.setFont(font)
@@ -216,13 +238,13 @@ class DeckDialog(QDialog):
 
         fields_form = form_layout()
 
-        # Never silently guess fields: the user picks them explicitly so a wrong field can't slip through.
+        # Never guess fields: the user picks them, so a wrong field can't slip through. Only Jiten's own are known.
         word_label = QLabel("Word")
         word_combo = fit_combo(QComboBox())
         word_combo.addItem(CHOOSE_FIELD, "")
         for index, field_name in enumerate(fields):
             word_combo.addItem(_option_label(field_name, _first_value(samples, index, word_from_field)), field_name)
-        word_value = prior.word_field if prior and prior.word_field in fields else ""
+        word_value = known.word_field if known and known.word_field in fields else ""
         word_combo.setCurrentIndex(max(0, word_combo.findData(word_value)))
         fields_form.addRow(word_label, word_combo)
 
@@ -237,7 +259,7 @@ class DeckDialog(QDialog):
         for index, field_name in enumerate(fields):
             reading_combo.addItem(_option_label(field_name, _first_value(samples, index, furigana_to_reading)),
                                   field_name)
-        reading_value = prior.reading_field if prior and prior.reading_field in fields else ""
+        reading_value = known.reading_field if known and known.reading_field in fields else ""
         reading_combo.setCurrentIndex(max(0, reading_combo.findData(reading_value)))
         fields_form.addRow(reading_label, reading_combo)
 
@@ -311,12 +333,14 @@ class DeckDialog(QDialog):
         seen_mids: set[int] = set()
         for mid, name, count in collect.note_types_in_deck(self.col, deck_id):
             seen_mids.add(mid)
+            if self._only_note_types is not None and mid not in self._only_note_types:
+                continue
             model = self.col.models.get(mid)
             fields = self.col.models.field_names(model) if model else []
             if not fields or not (model and model.get("tmpls")):
                 continue
             box, entry, row_stale = self._build_note_type_box(
-                deck_id, mid, name, count, model, fields, previous.get(mid),
+                deck_id, mid, name, count, model, fields, previous.get(mid), not previous,
             )
             stale.extend(row_stale)
             self._cards_layout.addWidget(box)

@@ -494,6 +494,29 @@ def best_matching_deck_index(
     return best_idx
 
 
+class _LinkSyncCheck(QCheckBox):
+    """Offers to add a deck that's being linked to Jiten Sync, since linking alone doesn't sync its reviews."""
+
+    def __init__(self) -> None:
+        super().__init__("Also add to Jiten Sync")
+        self._state = ""
+        self.hide()  # Until set_state, which needs it to be placed in its window first.
+
+    def set_state(self, state: str) -> None:
+        """State is "available" (checked at first), "synced" if already in Jiten Sync, or "" to hide."""
+        synced = state == "synced"
+        if state != self._state:
+            self.setChecked(bool(state))
+        self._state = state
+        self.setEnabled(not synced)
+        self.setText("Already in Jiten Sync" if synced else "Also add to Jiten Sync")
+        self.setToolTip("" if synced else "Include this deck when syncing your Anki reviews to Jiten.")
+        self.setVisible(bool(state))
+
+    def wanted(self) -> bool:
+        return self.isEnabled() and self.isChecked() and not self.isHidden()
+
+
 class _LinkDeckDialog(QDialog):
     """Small picker dialog to pair a Jiten deck with an existing Anki deck."""
 
@@ -507,8 +530,10 @@ class _LinkDeckDialog(QDialog):
         allow_unlink: bool = False,
         coverage_in_anki_enabled: bool = True,
         deck_updates_enabled: bool = True,
+        get_sync_state: Callable[[int], str] | None = None,
     ):
         super().__init__(parent)
+        self._get_sync_state = get_sync_state
         self.setWindowTitle("Link existing Anki deck")
         self.setMinimumWidth(420)
         self.unlinked = False
@@ -560,6 +585,11 @@ class _LinkDeckDialog(QDialog):
         note.setStyleSheet("color: palette(placeholder-text); padding: 2px 0;")
         layout.addWidget(note)
 
+        self.sync_check = _LinkSyncCheck()
+        layout.addWidget(self.sync_check)
+        self._update_sync_check()
+        self.deck_combo.currentIndexChanged.connect(self._update_sync_check)
+
         layout.addStretch(1)
 
         btn_row = QHBoxLayout()
@@ -582,6 +612,11 @@ class _LinkDeckDialog(QDialog):
         layout.addLayout(btn_row)
         self.adjustSize()
         self.resize(max(440, self.width()), self.sizeHint().height() + 12)
+
+    def _update_sync_check(self, *_args: Any) -> None:
+        deck_id = self.deck_combo.currentData()
+        known = self._get_sync_state is not None and deck_id is not None
+        self.sync_check.set_state(self._get_sync_state(int(deck_id)) if known else "")
 
     def _on_unlink(self) -> None:
         self.unlinked = True
@@ -630,6 +665,8 @@ class ImporterDialog(QDialog):
         on_list_anki_decks: Callable[[int | None], tuple[list[tuple[int, str]], Any, bool]] | None = None,
         on_link_deck: Callable[[int, int, str, int | None], tuple[bool, str]] | None = None,
         on_unlink_deck: Callable[[int], tuple[bool, str]] | None = None,
+        on_get_sync_state: Callable[[int], str] | None = None,
+        on_add_to_sync: Callable[[int, QWidget], str] | None = None,
         on_get_link: Callable[[int], Any] | None = None,
         on_get_study_link: Callable[[int], Any] | None = None,
         on_count_destination: Callable[..., tuple[str, int]] | None = None,
@@ -658,6 +695,8 @@ class ImporterDialog(QDialog):
         self.on_list_anki_decks = on_list_anki_decks
         self.on_link_deck = on_link_deck
         self.on_unlink_deck = on_unlink_deck
+        self.on_get_sync_state = on_get_sync_state
+        self.on_add_to_sync = on_add_to_sync
         self.on_get_link = on_get_link
         self.on_get_study_link = on_get_study_link
         self.on_count_destination = on_count_destination
@@ -787,6 +826,8 @@ class ImporterDialog(QDialog):
             )
         self._opt_group.setVisible(not in_link)
         self._dest_group.setVisible(not in_link)
+        can_sync = in_link and self.on_get_sync_state is not None
+        self.link_sync_check.set_state(self.on_get_sync_state(int(self._preferred_link_deck_id)) if can_sync else "")
         self.count_label.setVisible(not in_link)
         self.import_btn.setVisible(not in_link)
         self.import_btn.setDefault(False)
@@ -1254,6 +1295,9 @@ class ImporterDialog(QDialog):
         dest_layout.addWidget(self.add_sync_check)
         body_layout.addWidget(dest_group)
 
+        self.link_sync_check = _LinkSyncCheck()
+        body_layout.addWidget(self.link_sync_check)
+
         body_layout.addStretch(1)
         self.detail_scroll.setWidget(body)
         outer.addWidget(self.detail_scroll, 1)
@@ -1527,13 +1571,18 @@ class ImporterDialog(QDialog):
     def _prev_page(self) -> None:
         if self._offset <= 0:
             return
-        self._search_timer.stop()
+        if self._search_timer.isActive():
+            self._reset_and_load()
+            return
         self._load_decks(offset=max(0, self._offset - self._page_size))
 
     def _next_page(self) -> None:
         if self._offset + len(self._decks) >= self._total_items:
             return
-        self._search_timer.stop()
+        # The search text just changed, so show its first page instead of skipping to the second.
+        if self._search_timer.isActive():
+            self._reset_and_load()
+            return
         self._load_decks(offset=self._offset + self._page_size)
 
     def _load_decks(self, *, offset: int | None = None) -> None:
@@ -2335,6 +2384,11 @@ class ImporterDialog(QDialog):
             return deck.study_deck_id in linked_study_ids
         return self.on_get_study_link is not None and self.on_get_study_link(deck.study_deck_id) is not None
 
+    def refresh_links(self) -> None:
+        """Updates the link button and In Anki badges after a deck was linked or unlinked."""
+        self._sync_link_button_label()
+        self._refresh_in_anki_badges()
+
     def _refresh_in_anki_badges(self) -> None:
         if (
             self.on_get_linked_ids is None
@@ -2380,6 +2434,8 @@ class ImporterDialog(QDialog):
             )
             ok, message = self.on_link_deck(self._selected_target.deck_id, anki_id, anki_name, parent_jiten_id)
             if ok:
+                if self.link_sync_check.wanted():
+                    message = self._add_linked_deck_to_sync(anki_id, message)
                 self._preferred_link_deck_id = None
                 self._preferred_link_deck_name = ""
                 if self.on_notify is not None:
@@ -2421,6 +2477,7 @@ class ImporterDialog(QDialog):
             allow_unlink=(current_link is not None and self.on_unlink_deck is not None),
             coverage_in_anki_enabled=self._coverage_in_anki_active(),
             deck_updates_enabled=bool(self.settings.importer.enable_deck_updates),
+            get_sync_state=self.on_get_sync_state,
         )
         exec_fn = getattr(picker, "exec", None) or getattr(picker, "exec_")
         if exec_fn() != _DIALOG_ACCEPTED:
@@ -2428,8 +2485,7 @@ class ImporterDialog(QDialog):
         if picker.unlinked and self.on_unlink_deck is not None:
             ok, message = self.on_unlink_deck(self._selected_target.deck_id)
             self._set_import_status(message, ok=ok)
-            self._sync_link_button_label()
-            self._refresh_in_anki_badges()
+            self.refresh_links()
             return
         chosen = picker.selected_deck()
         if chosen is None:
@@ -2441,11 +2497,17 @@ class ImporterDialog(QDialog):
             else None
         )
         ok, message = self.on_link_deck(self._selected_target.deck_id, anki_id, anki_name, parent_jiten_id)
+        if ok and picker.sync_check.wanted():
+            message = self._add_linked_deck_to_sync(anki_id, message)
         if ok and self._preferred_link_deck_id == anki_id:
             self._preferred_link_deck_id = None
         self._set_import_status(message, ok=ok)
-        self._sync_link_button_label()
-        self._refresh_in_anki_badges()
+        self.refresh_links()
+
+    def _add_linked_deck_to_sync(self, anki_deck_id: int, message: str) -> str:
+        """Adds a deck that was just linked to Jiten Sync and returns the message with the result."""
+        result = self.on_add_to_sync(anki_deck_id, self) if self.on_add_to_sync is not None else ""
+        return f"{message} {result}".strip()
 
     def _set_import_status(self, text: str, ok: bool | None = None) -> None:
         self.import_status_label.setText(text)
@@ -2629,8 +2691,7 @@ class ImporterDialog(QDialog):
                 self._busy_import = False
                 self.import_btn.setText("Import deck")
                 self._sync_import_button()
-                self._sync_link_button_label()
-                self._refresh_in_anki_badges()
+                self.refresh_links()
                 if error is not None:
                     self._set_import_status(str(error), ok=False)
                 elif result is not None:

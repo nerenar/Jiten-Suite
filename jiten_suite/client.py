@@ -75,6 +75,9 @@ STUDY_DECK_TYPE_LABELS: dict[int, str] = {
     STUDY_DECK_TYPE_MEDIA_GROUP: "Media group",
 }
 
+# Jiten calls a line within a franchise a series too.
+MEDIA_GROUP_KIND_LABELS: dict[int, str] = {1: "Franchise", 2: "Series", 3: "Series"}
+
 KNOWN_STATE_LABELS: dict[int, str] = {
     0: "New",
     1: "Young",
@@ -563,6 +566,9 @@ class MediaDeck:
                     if isinstance(c, str) and c.strip():
                         cover = c.strip()
                         break
+        type_label = STUDY_DECK_TYPE_LABELS.get(deck_type, "Study deck")
+        if deck_type == STUDY_DECK_TYPE_MEDIA_GROUP:
+            type_label = MEDIA_GROUP_KIND_LABELS.get(_safe_int(item.get("groupKind")), type_label)
         total_words = max(0, _safe_int(item.get("totalWords")))
         mature_plus = max(0, _safe_int(item.get("matureCount"))) + max(0, _safe_int(item.get("masteredCount")))
         young = max(0, _safe_int(item.get("youngCount")))
@@ -583,7 +589,7 @@ class MediaDeck:
             children_deck_count=0,
             study_deck_id=study_id,
             study_deck_type=deck_type,
-            study_deck_type_label=STUDY_DECK_TYPE_LABELS.get(deck_type, "Study deck"),
+            study_deck_type_label=type_label,
             building=bool(item.get("building", False)),
             parent_deck_id=_safe_int(item.get("parentDeckId")) or None,
             parent_original_title=str(item.get("parentTitle") or "").strip(),

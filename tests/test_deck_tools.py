@@ -1181,7 +1181,8 @@ class DeckToolsControllerTests(unittest.TestCase):
                 imported_store=imp_store,
             )
 
-            # Test 1: Real Anki cram deck (resched=False) via addon hooks: Good moves card back (odid -> 0).
+            # Test 1: Real Anki cram deck (resched=False) via addon hooks: Easy moves card back (odid -> 0).
+            # Newer Anki does the same for Good, but 23.10 keeps those cards in the cram deck.
             from jiten_suite import addon as addon_module
 
             cram_did = int(self.col.decks.new_filtered("Cram Real"))
@@ -1202,12 +1203,12 @@ class DeckToolsControllerTests(unittest.TestCase):
                 patch.object(addon_module, "load_settings", return_value=settings),
             ):
                 addon_module._cram_answer_cids.clear()
-                self.assertEqual(addon_module._on_reviewer_will_answer_card((True, 3), None, cram_card), (True, 3))
+                self.assertEqual(addon_module._on_reviewer_will_answer_card((True, 4), None, cram_card), (True, 4))
                 cram_card.start_timer()
-                self.col.sched.answerCard(cram_card, 3)
+                self.col.sched.answerCard(cram_card, 4)
                 cram_card.load()
                 self.assertEqual(cram_card.odid, 0)  # Anki returned card to home deck before did_answer!
-                addon_module._on_reviewer_did_answer_card(None, cram_card, 3)
+                addon_module._on_reviewer_did_answer_card(None, cram_card, 4)
             self.assertEqual(self.col.get_card(cram_dup_cids[0]).queue, 0)
 
             # Test 2: Ambiguous ID-less いる suspends neither 100:0 nor 200:0.

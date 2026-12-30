@@ -701,6 +701,7 @@ def plan_deck_update(
 
     incoming_id_keys = {n.id_key for n in incoming_notes if n.id_key}
     incoming_text_keys = {n.text_key for n in incoming_notes if n.text_key}
+    incoming_words = {n.word for n in incoming_notes if n.word}
     incoming_text_keys_without_id = {n.text_key for n in incoming_notes if not n.id_key and n.text_key}
     previously_imported_keys = set(link.imported_word_keys)
     has_prev_id_keys = any(k.startswith("id:") for k in previously_imported_keys)
@@ -760,6 +761,8 @@ def plan_deck_update(
                 still_in_incoming = True
             elif id_key and not incoming_id_keys and text_key and text_key in incoming_text_keys:
                 still_in_incoming = True
+            elif nid in existing_words_without_reading.get(word, ()) and word in incoming_words:
+                still_in_incoming = True  # Matched by word alone, as when deciding what to add.
             if still_in_incoming:
                 continue
 

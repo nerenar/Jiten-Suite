@@ -142,6 +142,61 @@ def build_preset_payload(
     return build_download_payload(opts, authenticated=authenticated)
 
 
+def confirm_unlink(
+    parent: QWidget | None,
+    link: ImportedDeckLink,
+    *,
+    coverage_enabled: bool,
+    updates_enabled: bool = True,
+    in_sync: bool = False,
+) -> bool:
+    fallback_name = (
+        f"Jiten Study Deck #{link.study_deck_id}"
+        if link.is_study_deck
+        else f"Jiten Deck #{link.jiten_deck_id}"
+    )
+    deck_name = link.anki_deck_name or fallback_name
+    if not updates_enabled:
+        in_coverage = coverage_enabled and not link.is_study_deck
+        detail = "It will be removed from Jiten Coverage." if in_coverage else ""
+    elif link.is_study_deck:
+        detail = "Manual updates from this Jiten study deck will no longer appear in the deck menu."
+    elif coverage_enabled:
+        detail = "It will be removed from Jiten Coverage and deck update checks."
+    else:
+        detail = "Deck update checks will stop for this deck."
+    details = " ".join(filter(None, (detail, "It will stay in Jiten Sync." if in_sync else "")))
+    confirm = QDialog(parent)
+    confirm.setWindowTitle("Unlink deck from Jiten")
+    confirm.setMinimumWidth(380)
+    c_layout = QVBoxLayout(confirm)
+    c_layout.setContentsMargins(16, 14, 16, 14)
+    c_layout.setSpacing(12)
+    c_layout.addWidget(
+        _wrap(
+            f'Unlink "{deck_name}" from Jiten?' + (f"\n\n{details}" if details else ""),
+            can_grow=True,
+        )
+    )
+    c_btns = QHBoxLayout()
+    c_btns.setSpacing(8)
+    c_btns.addStretch(1)
+    cancel_btn = QPushButton("Cancel")
+    cancel_btn.setDefault(True)
+    cancel_btn.clicked.connect(confirm.reject)
+    unlink_btn = QPushButton("Unlink")
+    unlink_btn.setAutoDefault(False)
+    unlink_btn.clicked.connect(confirm.accept)
+    c_btns.addWidget(cancel_btn)
+    c_btns.addWidget(unlink_btn)
+    c_layout.addLayout(c_btns)
+    fit_dialog_height(confirm, min_width=380)
+    cancel_btn.setFocus()
+    accepted_code = _enum(QDialog, "DialogCode", "Accepted")
+    res = confirm.exec() if hasattr(confirm, "exec") else confirm.exec_()
+    return res == accepted_code
+
+
 class DeckUpdateDialog(QDialog):
     """Preview-first dialog for pulling new cards (and optionally cleaning removed New cards) from Jiten."""
 
@@ -173,6 +228,7 @@ class DeckUpdateDialog(QDialog):
         on_unlink: Callable[[], tuple[bool, str]] | None = None,
         on_set_ignore: Callable[[bool], None],
         coverage_enabled: bool = True,
+        is_in_sync: Callable[[], bool] | None = None,
         notetypes: list[tuple[int, str, list[str]]] | None = None,
         saved_notetype_maps: dict[str, dict[str, str]] | None = None,
         on_set_notetype: Callable[[int | None, dict[str, str]], bool | None] | None = None,
@@ -188,6 +244,7 @@ class DeckUpdateDialog(QDialog):
         self._on_unlink = on_unlink
         self._on_set_ignore = on_set_ignore
         self._coverage_enabled = coverage_enabled
+        self._is_in_sync = is_in_sync
         self._notetypes: list[tuple[int, str, list[str]]] = list(notetypes or [])
         self._notetype_by_id: dict[int, tuple[str, list[str]]] = {
             mid: (name, fields) for mid, name, fields in self._notetypes
@@ -355,7 +412,7 @@ class DeckUpdateDialog(QDialog):
         btn_row.addWidget(self.retry_btn)
 
         self.unlink_btn = QPushButton("Unlink…")
-        self.unlink_btn.setToolTip("Unlink this deck from Jiten. Your Anki cards won't be deleted.")
+        self.unlink_btn.setToolTip("Unlink this deck from Jiten.")
         hide_unless(self.unlink_btn, self._on_unlink is not None)
         self.unlink_btn.clicked.connect(self._on_unlink_clicked)
         btn_row.addWidget(self.unlink_btn)
@@ -399,6 +456,16 @@ class DeckUpdateDialog(QDialog):
             target_h = layout.sizeHint().height()
         final_h = max(target_h, layout.minimumSize().height()) + 6
         self.resize(target_w, final_h)
+
+    def _show_problem(self, text: str) -> None:
+        """Shows an error, making the window taller if the text needs it. Never shrinks the window."""
+        self.status_label.setText(text)
+        layout = self.layout()
+        layout.invalidate()
+        layout.activate()
+        needed = layout.heightForWidth(self.width()) + 6
+        if needed > self.height():
+            self.resize(self.width(), needed)
 
     def closeEvent(self, event: Any) -> None:
         self._closed = True
@@ -560,7 +627,7 @@ class DeckUpdateDialog(QDialog):
                 prefs=self._download_prefs,
             )
         except Exception as exc:
-            self.status_label.setText(str(exc))
+            self._show_problem(str(exc))
             return
         self._active_payload = payload
         self._start_check(payload, preset_key=preset)
@@ -592,14 +659,14 @@ class DeckUpdateDialog(QDialog):
                 self.unlink_btn.setEnabled(True)
                 self.skip_btn.setEnabled(True)
                 if error is not None:
-                    self.status_label.setText(f"Could not check for updates: {error}")
                     if self._link.has_saved_options:
                         self.retry_btn.setVisible(True)
+                    self._show_problem(f"Could not check for updates: {error}")
                     return
                 if plan is None:
-                    self.status_label.setText("Could not inspect deck updates.")
                     if self._link.has_saved_options:
                         self.retry_btn.setVisible(True)
+                    self._show_problem("Could not inspect deck updates.")
                     return
                 if preset_key is not None:
                     self._plans_by_preset[preset_key] = (plan, payload)
@@ -683,53 +750,12 @@ class DeckUpdateDialog(QDialog):
     def _on_unlink_clicked(self) -> None:
         if self._busy or self._on_unlink is None:
             return
-        fallback_name = (
-            f"Jiten Study Deck #{self._link.study_deck_id}"
-            if self._link.is_study_deck
-            else f"Jiten Deck #{self._link.jiten_deck_id}"
-        )
-        deck_name = self._link.anki_deck_name or fallback_name
-        if self._link.is_study_deck:
-            detail = "Manual updates from this Jiten study deck will no longer appear in the deck menu. "
-        elif self._coverage_enabled:
-            detail = "It will be removed from Jiten Coverage (In Anki) and deck update checks. "
-        else:
-            detail = "Deck update checks will stop for this deck. "
-        confirm = QDialog(self)
-        confirm.setWindowTitle("Unlink deck from Jiten")
-        confirm.setMinimumWidth(380)
-        c_layout = QVBoxLayout(confirm)
-        c_layout.setContentsMargins(16, 14, 16, 14)
-        c_layout.setSpacing(12)
-        c_layout.addWidget(
-            _wrap(
-                f'Unlink "{deck_name}" from Jiten?\n\n'
-                f"{detail}"
-                "Your Anki deck and cards will not be deleted.",
-                can_grow=True,
-            )
-        )
-        c_btns = QHBoxLayout()
-        c_btns.setSpacing(8)
-        c_btns.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setDefault(True)
-        cancel_btn.clicked.connect(confirm.reject)
-        unlink_btn = QPushButton("Unlink")
-        unlink_btn.setAutoDefault(False)
-        unlink_btn.clicked.connect(confirm.accept)
-        c_btns.addWidget(cancel_btn)
-        c_btns.addWidget(unlink_btn)
-        c_layout.addLayout(c_btns)
-        fit_dialog_height(confirm, min_width=380)
-        cancel_btn.setFocus()
-        accepted_code = _enum(QDialog, "DialogCode", "Accepted")
-        res = confirm.exec() if hasattr(confirm, "exec") else confirm.exec_()
-        if res != accepted_code:
+        in_sync = self._is_in_sync is not None and self._is_in_sync()
+        if not confirm_unlink(self, self._link, coverage_enabled=self._coverage_enabled, in_sync=in_sync):
             return
         ok, message = self._on_unlink()
         if not ok:
-            self.status_label.setText(message)
+            self._show_problem(message)
             return
         self._closed = True
         self.reject()
@@ -764,7 +790,7 @@ class DeckUpdateDialog(QDialog):
                 if error is not None:
                     self.apply_btn.setEnabled(True)
                     self.skip_btn.setEnabled(True)
-                    self.status_label.setText(f"Update failed: {error}")
+                    self._show_problem(f"Update failed: {error}")
                     return
                 self._closed = True
                 self.accept()

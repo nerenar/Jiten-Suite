@@ -101,12 +101,12 @@ class SettingsDialogBackupTests(unittest.TestCase):
         self.assertTrue(dialog.toolbar_check.isChecked())
         self.assertEqual(dialog.backup_combo.currentData(), "daily")
         self.assertEqual(dialog.backup_keep_spin.value(), 3)
-        self.assertTrue(dialog.backup_keep_spin.isEnabled())
+        self.assertFalse(dialog.backup_keep_spin.isHidden())
         dialog.toolbar_check.setChecked(False)
         dialog.backup_combo.setCurrentIndex(dialog.backup_combo.findData("off"))
-        self.assertFalse(dialog.backup_keep_spin.isEnabled())
+        self.assertTrue(dialog.backup_keep_spin.isHidden())
         dialog.backup_combo.setCurrentIndex(dialog.backup_combo.findData("weekly"))
-        self.assertTrue(dialog.backup_keep_spin.isEnabled())
+        self.assertFalse(dialog.backup_keep_spin.isHidden())
         dialog.backup_keep_spin.setValue(5)
         collected = dialog._collect()
         self.assertFalse(collected.show_toolbar_button)
@@ -376,6 +376,96 @@ class SettingsDialogBackupTests(unittest.TestCase):
         dialog.reload_decks([new_deck])
         self.assertEqual(dialog.deck_list.count(), 1)
         self.assertEqual(dialog._saved_config["decks"][0]["deck_id"], 42)
+
+    def test_hidden_sub_options_keep_their_values(self):
+        settings = Settings(api_key="ak_test", auto_backup="off", backup_keep=7)
+        settings.importer = ImporterSettings(
+            use_parent_deck=False, parent_deck="Mine", enable_deck_updates=False, auto_update_linked_decks=True
+        )
+        settings.card_info.show_frequency_ranks = False
+        settings.card_info.show_custom_frequency_lists = True
+        settings.card_info.show_example_sentences = False
+        settings.card_info.show_furigana = False
+        dialog = self._make_dialog(settings=settings)
+        self.addCleanup(dialog.force_close)
+        sub_options = (
+            dialog.backup_keep_spin, dialog._imp_update_opts, dialog._ci_rank_opts, dialog._ci_sent_opts
+        )
+        self.assertTrue(all(widget.isHidden() for widget in sub_options))
+        # The parent deck name stays visible, so people can see there's something to type.
+        self.assertFalse(dialog.imp_parent_edit.isHidden() or dialog.imp_parent_edit.isEnabled())
+        self.assertTrue(dialog._ci_sent_opts.isAncestorOf(dialog.ci_furigana_check))
+        self.assertEqual(dialog._collect().to_config(), {**settings.to_config(), "setup_done": True})
+
+        dialog.backup_combo.setCurrentIndex(dialog.backup_combo.findData("daily"))
+        for check in (
+            dialog.imp_use_parent_check, dialog.imp_updates_enabled_check, dialog.ci_ranks_check, dialog.ci_sentences_check
+        ):
+            check.setChecked(True)
+        self.assertFalse(any(widget.isHidden() for widget in sub_options))
+        self.assertTrue(dialog.imp_parent_edit.isEnabled())
+        now = dialog._collect()
+        self.assertEqual((now.backup_keep, now.importer.parent_deck), (7, "Mine"))
+        self.assertTrue(now.importer.auto_update_linked_decks)
+        self.assertTrue(now.card_info.show_custom_frequency_lists)
+        self.assertFalse(now.card_info.show_furigana)
+
+    def test_outside_changes_alone_are_not_unsaved_changes(self):
+        for maps in ({}, {"42": {"Word": "Front"}}):
+            dialog = self._make_dialog(settings=Settings(api_key="ak_test"))
+            self.addCleanup(dialog.force_close)
+            outside = Settings(api_key="ak_test")
+            outside.coverage.collapsed = True
+            outside.importer.custom_note_type_maps = maps
+            dialog.sync_external_state(outside)
+            self.assertEqual(dialog._collect().to_config(), dialog._saved_config)
+
+    def test_outside_changes_keep_an_unsaved_sort(self):
+        for changes in ({"collapsed": True}, {"pinned_deck_ids": [5]}, {"width": "medium"}):
+            with self.subTest(changes):
+                dialog = self._make_dialog(settings=Settings(api_key="ak_test"))
+                self.addCleanup(dialog.force_close)
+                dialog.cov_sort_combo.setCurrentIndex(dialog.cov_sort_combo.findData("title"))
+                outside = Settings(api_key="ak_test")
+                for key, value in changes.items():
+                    setattr(outside.coverage, key, value)
+                dialog.sync_external_state(outside)
+                self.assertEqual(dialog._collect().coverage.sort_by, "title")
+                self.assertNotEqual(dialog._collect().to_config(), dialog._saved_config)
+
+                # Sorting in Coverage itself still updates Settings.
+                outside.coverage.sort_by, outside.coverage.sort_order = "difficulty", "desc"
+                dialog.sync_external_state(outside)
+                self.assertEqual(dialog._collect().to_config(), dialog._saved_config)
+
+    def test_outside_deck_changes_keep_unsaved_deck_edits(self):
+        def deck(did, word="Expression", mids=(1,)):
+            types = {mid: NoteTypeMapping(mid, f"Type {mid}", word, "Reading", 0, "Card 1") for mid in mids}
+            return DeckSync(deck_id=did, deck_name=f"Deck {did}", note_types=types)
+
+        def reloaded(edited, outside):
+            dialog = self._make_dialog(settings=Settings(api_key="ak_test", decks=[deck(1), deck(2), deck(3)]))
+            self.addCleanup(dialog.force_close)
+            dialog.settings.decks = edited
+            dialog.reload_decks(outside)
+            self.assertEqual(dialog.deck_list.count(), len(dialog.settings.decks))
+            self.assertEqual(dialog._saved_config["decks"], [d.to_config() for d in outside])
+            return dialog.settings.decks
+
+        saved = [deck(1), deck(2), deck(3)]
+        # Edited 1, removed 2 and added 4 here, then Deck Importer added 5.
+        edited = [deck(1, "Word"), deck(3), deck(4)]
+        self.assertEqual(reloaded(edited, [*saved, deck(5)]), [*edited, deck(5)])
+        # Nothing unsaved, so the outside list is used as it is.
+        self.assertEqual(reloaded(list(saved), [deck(5), *saved]), [deck(5), *saved])
+        # Deck 3 was deleted in Anki.
+        self.assertEqual(reloaded(edited, saved[:2]), [deck(1, "Word"), deck(4)])
+        # An import added a note type to deck 1, which was also edited here.
+        both = reloaded([deck(1, "Word"), deck(2), deck(3)], [deck(1, mids=(1, 9)), deck(2), deck(3)])
+        self.assertEqual(both[0].note_types[1].word_field, "Word")
+        self.assertIn(9, both[0].note_types)
+        # Importing into a deck that was removed here adds it back.
+        self.assertIn(deck(2, mids=(1, 9)), reloaded(edited, [deck(1), deck(2, mids=(1, 9)), deck(3)]))
 
     def test_outside_changes_keep_unsaved_update_and_rank_edits(self):
         def outside(**card_info) -> Settings:
@@ -729,6 +819,48 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         mapping = dialog.result_deck.note_types[100]
         self.assertTrue(mapping.parse_words)
         self.assertEqual((mapping.word_field, mapping.reading_field, mapping.template_ord), ("Word", "", 1))
+
+    def test_only_jitens_own_note_type_has_its_fields_filled_in(self):
+        def rows(name, fields, existing=None):
+            col = _DeckCol()
+            col.models._model["flds"] = [{"name": field} for field in fields]
+            with patch.object(ui_module.collect, "note_types_in_deck", return_value=[(100, name, 5)]), \
+                 patch.object(ui_module.collect, "sample_notes", return_value=[["猫", "ねこ"]]):
+                dialog = DeckDialog(None, col, existing, set())
+            self.addCleanup(dialog.close)
+            row = dialog._rows[0]
+            return row["check"].isChecked(), row["word"].currentData(), row["reading"].currentData(), row["example"].text()
+
+        fields = ["Expression", "ExpressionReading"]
+        self.assertEqual(rows("Lapis (Jiten)", fields), (True, "Expression", "ExpressionReading", "猫 (ねこ)"))
+        self.assertEqual(rows("Lapis", fields)[:3], (False, "", ""))
+        self.assertEqual(rows("Lapis (Jiten)", ["Expression", "Reading"])[:3], (False, "", ""))  # Fields were renamed.
+        # Left out of this deck before, so it stays unticked.
+        other = NoteTypeMapping(mid=5, name="Other", word_field="W", reading_field="", template_ord=0, template_name="")
+        self.assertFalse(rows("Lapis (Jiten)", fields, DeckSync(deck_id=10, deck_name="Mining", note_types={5: other}))[0])
+
+    def test_link_window_offers_jiten_sync(self):
+        from jiten_suite.importer.ui import _LinkDeckDialog
+
+        states = {1: "available", 2: "synced", 3: "available"}
+        dialog = _LinkDeckDialog(None, "X", [(1, "A"), (2, "B"), (3, "C")], get_sync_state=states.get)
+        self.addCleanup(dialog.close)
+        check = dialog.sync_check
+        self.assertFalse(check.isHidden())
+        self.assertTrue(check.wanted())  # On unless the user turns it off.
+        check.setChecked(False)
+        self.assertFalse(check.wanted())
+        dialog.deck_combo.setCurrentIndex(1)
+        self.assertEqual((check.text(), check.isEnabled(), check.wanted()), ("Already in Jiten Sync", False, False))
+        dialog.deck_combo.setCurrentIndex(2)
+        self.assertEqual((check.text(), check.isEnabled(), check.isChecked()), ("Also add to Jiten Sync", True, True))
+        check.setChecked(False)
+        dialog.deck_combo.setCurrentIndex(0)
+        self.assertFalse(check.wanted())  # Stays off for other decks.
+        off = _LinkDeckDialog(None, "X", [(1, "A")], get_sync_state=lambda _did: "")
+        self.addCleanup(off.close)
+        self.assertTrue(off.sync_check.isHidden())
+        self.assertFalse(off.sync_check.wanted())
 
     def test_existing_deck_preserves_saved_mapping(self):
         col = _DeckCol()
@@ -1199,6 +1331,115 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         shown = [dlg.source_combo.itemData(i) for i in range(dlg.source_combo.count())]
         self.assertEqual([key for key in shown if key.startswith("custom:")], ["custom:9"])
         self.assertEqual(dlg.source_combo.currentData(), "global")
+
+    def test_reorder_dialog_says_why_no_card_could_be_sorted(self):
+        from jiten_suite.deck_tools.frequency import RepositionItem, RepositionPlan
+        from jiten_suite.deck_tools.ui import _PLAIN_TEXT, ReorderFrequencyDialog
+
+        dlg = ReorderFrequencyDialog(
+            None, decks=[(1, "Mining")], on_preview=lambda *a: None, on_apply=lambda *a: None)
+        self.addCleanup(dlg.force_close)
+        dlg._populate_preview(RepositionPlan(
+            1, "Mining", "", 3, 0, 3, 0, [RepositionItem(5, "空欄", "", None, "", "empty field")],
+            summary="Not sorted: 3", unmatched_reasons={"empty field": 2, 'no "<b>" field': 1}))
+        self.assertEqual(
+            dlg.status_label.text(),
+            'No Japanese words found in this field (2 empty field, 1 no "<b>" field). Try another one.')
+        self.assertEqual(dlg.status_label.textFormat(), _PLAIN_TEXT)
+        self.assertEqual(dlg.preview_list.item(0).text(), "New #1 · 空欄 (empty field)")
+        self.assertFalse(dlg.apply_btn.isEnabled())
+
+        # The same goes for a frequency list that has none of the words.
+        dlg.preview_list.clear()
+        dlg._populate_preview(RepositionPlan(1, "Mining", "Global", 1, 0, 1, 0, [RepositionItem(5, "空欄", "", None)]))
+        self.assertEqual(dlg.preview_list.item(0).text(), "New #1 · 空欄 (unmatched)")
+        self.assertFalse(dlg.apply_btn.isEnabled())
+
+    def test_reorder_preview_lists_the_unsorted_cards_and_wraps_long_rows(self):
+        from jiten_suite.deck_tools.frequency import RepositionItem, RepositionPlan
+        from jiten_suite.deck_tools.ui import MAX_REORDER_ROWS, ReorderFrequencyDialog
+
+        dlg = ReorderFrequencyDialog(
+            None, decks=[(1, "Mining")], on_preview=lambda *a: None, on_apply=lambda *a: None)
+        self.addCleanup(dlg.force_close)
+
+        def preview(count):
+            items = [RepositionItem(i, "今日はとても長い話をします。" * 4, "", None, "", "i+9: " + "、".join(["長い言葉"] * 9))
+                     for i in range(count - 1)] + [RepositionItem(count, "空欄", "", None, "", "empty field")]
+            dlg._populate_preview(RepositionPlan(1, "Mining", "", count, count - 1, 1, 0, items, summary="Sorted"))
+            return dlg.preview_list
+
+        rows = preview(1200)
+        self.assertEqual(rows.count(), 1200)
+        self.assertEqual(rows.item(1199).text(), "New #1,200 · 空欄 (empty field)")
+        dlg.show()
+        QApplication.processEvents()
+        self.assertEqual(rows.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(rows.visualItemRect(rows.item(0)).height(), rows.visualItemRect(rows.item(1199)).height())
+        dlg.preview_list.clear()
+        rows = preview(MAX_REORDER_ROWS + 3)
+        self.assertEqual(rows.item(rows.count() - 1).text(), "…and 3 more cards")
+
+    def test_reorder_dialog_opens_with_the_last_used_order(self):
+        from jiten_suite.client import CustomFrequencyList
+        from jiten_suite.deck_tools.ui import ReorderFrequencyDialog
+
+        saved, loads = {}, []
+
+        def reopen(field="Sentence"):
+            dlg = ReorderFrequencyDialog(
+                None, decks=[(1, "Mining")], has_api_key=True, on_fetch_custom_lists=loads.append,
+                on_preview=lambda *a: None, on_apply=lambda *a: None,
+                on_list_fields=lambda *a: ["Word", "Sentence"], get_sentence_field=lambda _did: field,
+                saved_order=dict(saved), on_order_chosen=saved.__setitem__)
+            self.addCleanup(dlg.force_close)
+            return dlg
+
+        def chosen(dlg):
+            return dlg.sort_combo.currentData(), dlg.source_combo.currentData()
+
+        dlg = reopen()
+        self.assertEqual(chosen(dlg), ("frequency", "global"))
+        dlg.sort_combo.setCurrentIndex(1)
+        dlg = reopen()
+        self.assertEqual(chosen(dlg), ("sentence", "global"))
+        self.assertEqual(dlg.field_combo.currentData(), "Sentence")
+        self.assertTrue(dlg.preview_btn.isEnabled())
+        self.assertIn("Click Preview order to check", dlg.status_label.text())
+        self.assertIn("Choose the field", reopen(field="").status_label.text())
+
+        dlg.sort_combo.setCurrentIndex(0)
+        dlg.source_combo.setCurrentIndex(2)
+        self.assertEqual(chosen(reopen()), ("frequency", dlg.source_combo.itemData(2)))
+
+        # A custom list is selected once the lists have loaded.
+        lists = [CustomFrequencyList(7, "Mine"), CustomFrequencyList(8, "Other")]
+        loads[-1](True, lists)
+        dlg = reopen()
+        loads[-1](True, lists)
+        dlg.source_combo.setCurrentIndex(dlg.source_combo.findData("custom:8"))
+        self.assertEqual(saved["source"], "custom:8")
+        dlg = reopen()
+        self.assertEqual(chosen(dlg), ("frequency", "global"))
+        loads[-1](True, lists)
+        self.assertEqual(chosen(dlg), ("frequency", "custom:8"))
+
+        dlg = reopen()  # The list is gone, or loading failed.
+        loads[-1](True, lists[:1])
+        self.assertEqual(chosen(dlg), ("frequency", "global"))
+        reopen()
+        loads[-1](False, "offline")
+        self.assertEqual(saved["source"], "custom:8")  # Only the user's own choices are saved.
+
+        dlg = reopen()  # The user chose something else, or started a preview, before the lists loaded.
+        dlg.preview_btn.click()
+        loads[-1](True, lists)
+        self.assertEqual(chosen(dlg), ("frequency", "global"))
+        dlg = reopen()
+        dlg.source_combo.setCurrentIndex(1)
+        picked = dlg.source_combo.currentData()
+        loads[-1](True, lists)
+        self.assertEqual(chosen(dlg), ("frequency", picked))
 
     def test_reorder_dialog_explains_gather_order_only_for_subdecks(self):
         from jiten_suite.deck_tools.ui import ReorderFrequencyDialog
@@ -2079,7 +2320,7 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             self.assertLessEqual(window.width(), 600)
 
     def test_setup_window_fits_without_scrolling(self) -> None:
-        from aqt.qt import QEvent, QProxyStyle, QScrollArea, QStyle
+        from aqt.qt import QEvent, QProxyStyle, QRect, QScrollArea, QStyle
 
         class RoomyStyle(QProxyStyle):  # macOS uses margins about this wide.
             def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802
@@ -2091,6 +2332,12 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         def delete_closed_windows() -> None:
             """Changing the style can crash Qt while closed windows are still waiting to be deleted."""
             QApplication.sendPostedEvents(None, getattr(QEvent, "Type", QEvent).DeferredDelete)
+
+        # Qt5's offscreen screen is only 800x600, where this window does need to scroll.
+        screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 1920, 1080))
+        screen_patch = patch.object(QApplication, "primaryScreen", lambda: screen)
+        screen_patch.start()
+        self.addCleanup(screen_patch.stop)
 
         old_style = self._app.style().objectName()
         delete_closed_windows()
@@ -2152,7 +2399,6 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         link = ImportedDeckLink(
             anki_deck_id=10, jiten_deck_id=42, anki_deck_name=name, download_payload={"format": 1, "downloadType": 1}
         )
-        error = JitenError("network", "Couldn't reach Jiten: " + "a long reason why this did not work " * 6)
         cut: list[str] = []
 
         def check(window: QDialog) -> int:
@@ -2163,17 +2409,52 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
                     cut.append(label.text())
             return 0
 
-        dlg = DeckUpdateDialog(
-            None, link=link, jiten_title=name, change_label="+1 subdeck", has_update_badge=True, authenticated=True,
-            download_prefs=DownloadPreferences(), default_remove_unstudied=False,
-            on_check=lambda _payload, done: done(None, error), on_apply=lambda *_a: None, on_skip=lambda: None,
-            on_unlink=lambda: (True, ""), on_set_ignore=lambda _v: None,
-        )
-        self.addCleanup(dlg.close)
-        check(dlg)
-        with patch.object(QDialog, "exec", check):
-            dlg._on_unlink_clicked()
-        self.assertEqual(cut, [])
+        old_font = self._app.font()
+        self.addCleanup(self._app.setFont, old_font)
+        for points in (old_font.pointSizeF(), 12, 18):
+            font = self._app.font()
+            font.setPointSizeF(points)
+            self._app.setFont(font)
+            for repeats in (1, 3, 6):
+                error = JitenError("network", "Couldn't reach Jiten: " + "a long reason why this did not work " * repeats)
+                with self.subTest(points=points, repeats=repeats):
+                    cut.clear()
+                    dlg = DeckUpdateDialog(
+                        None, link=link, jiten_title=name, change_label="+1 subdeck", has_update_badge=True,
+                        authenticated=True, download_prefs=DownloadPreferences(), default_remove_unstudied=False,
+                        on_check=lambda _payload, done, error=error: done(None, error), on_apply=lambda *_a: None,
+                        on_skip=lambda: None, on_unlink=lambda: (True, ""), on_set_ignore=lambda _v: None,
+                    )
+                    self.addCleanup(dlg.close)
+                    check(dlg)
+                    with patch.object(QDialog, "exec", check):
+                        dlg._on_unlink_clicked()
+                    self.assertEqual(cut, [])
+
+    def test_unlink_prompt_says_what_changes(self):
+        from aqt.qt import QDialog, QLabel
+
+        from jiten_suite.imported_decks import ImportedDeckLink
+        from jiten_suite.importer.update_ui import confirm_unlink
+
+        link = ImportedDeckLink(anki_deck_id=10, jiten_deck_id=42, anki_deck_name="Mining")
+        shown = []
+
+        def ask(window) -> int:
+            shown.append(window.findChild(QLabel).text())
+            return 0
+
+        with patch.object(QDialog, "exec", ask):
+            for coverage, updates, sync in ((True, True, True), (True, True, False), (False, True, True), (False, False, False)):
+                self.assertFalse(confirm_unlink(
+                    None, link, coverage_enabled=coverage, updates_enabled=updates, in_sync=sync))
+        question = 'Unlink "Mining" from Jiten?'
+        self.assertEqual(shown, [
+            f"{question}\n\nIt will be removed from Jiten Coverage and deck update checks. It will stay in Jiten Sync.",
+            f"{question}\n\nIt will be removed from Jiten Coverage and deck update checks.",
+            f"{question}\n\nDeck update checks will stop for this deck. It will stay in Jiten Sync.",
+            f"{question}",
+        ])
 
     def test_deck_update_dialog_remove_toggle_does_not_mutate_global_pref(self):
         from jiten_suite.imported_decks import ImportedDeckLink
@@ -2271,9 +2552,9 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         )
         self.addCleanup(dlg.force_close)
         self.assertTrue(dlg.imp_updates_enabled_check.isChecked())
-        self.assertTrue(dlg._imp_update_opts.isEnabled())
+        self.assertFalse(dlg._imp_update_opts.isHidden())
         dlg.imp_updates_enabled_check.setChecked(False)
-        self.assertFalse(dlg._imp_update_opts.isEnabled())
+        self.assertTrue(dlg._imp_update_opts.isHidden())
         collected = dlg._collect()
         self.assertFalse(collected.importer.enable_deck_updates)
 
@@ -2440,6 +2721,7 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
 
             settings = Settings(api_key="ak_test", setup_done=True)
             linked_calls: list[int] = []
+            unlinked_calls: list[int] = []
             dt = DeckToolsController(
                 mw=fake_mw,
                 store=store,
@@ -2454,6 +2736,7 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
                 imported_store=imp_store,
                 on_update_linked_deck=lambda _did: None,
                 on_link_anki_deck=lambda did: linked_calls.append(did),
+                on_unlink_anki_deck=lambda did: unlinked_calls.append(did),
             )
 
             # Unlinked deck -> shows Link to Jiten…
@@ -2461,7 +2744,7 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             dt.on_deck_options_menu(m_unlinked, 20)
             unlinked_labels = [a.text() for a in m_unlinked.actions()]
             self.assertIn("Link to Jiten…", unlinked_labels)
-            self.assertFalse(any("Update from Jiten" in a for a in unlinked_labels))
+            self.assertFalse(any("Update from Jiten" in a or "Unlink" in a for a in unlinked_labels))
             next(a for a in m_unlinked.actions() if a.text() == "Link to Jiten…").trigger()
             self.assertEqual(linked_calls, [20])
 
@@ -2471,12 +2754,23 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             linked_labels = [a.text() for a in m_linked.actions()]
             self.assertNotIn("Link to Jiten…", linked_labels)
             self.assertTrue(any("Update from Jiten" in a for a in linked_labels))
+            next(a for a in m_linked.actions() if a.text() == "Unlink from Jiten…").trigger()
+            self.assertEqual(unlinked_calls, [10])
+
+            # With linked deck updates off, it can still be unlinked.
+            settings = Settings(api_key="ak_test", setup_done=True, importer=ImporterSettings(enable_deck_updates=False))
+            m_no_updates = QMenu()
+            dt.on_deck_options_menu(m_no_updates, 10)
+            labels = [a.text() for a in m_no_updates.actions()]
+            self.assertIn("Unlink from Jiten…", labels)
+            self.assertFalse(any("Update from Jiten" in a for a in labels))
 
             # Importer disabled -> shows neither
             settings = Settings(api_key="ak_test", setup_done=True, importer=ImporterSettings(enabled=False))
             m_off = QMenu()
             dt.on_deck_options_menu(m_off, 20)
-            self.assertNotIn("Link to Jiten…", [a.text() for a in m_off.actions()])
+            dt.on_deck_options_menu(m_off, 10)
+            self.assertFalse(any("Link to" in a.text() or "Unlink" in a.text() for a in m_off.actions()))
 
             # ImporterDialog initial_search + focus_for_link from non-catalog tab
             queries: list[str] = []
@@ -2503,6 +2797,8 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
                 on_save_prefs=lambda *_a: None,
                 on_link_deck=lambda jid, aid, aname, pjid: (link_calls.append((jid, aid, aname, pjid)) or True, f"Linked to {aname}."),
                 on_notify=lambda msg, _ms: notices.append(msg),
+                on_get_sync_state=lambda did: "available" if did == 30 else "synced",
+                on_add_to_sync=lambda did, _parent: f"Added {did} to Jiten Sync.",
                 initial_search="Yotsuba&!",
                 preferred_link_deck_id=20,
                 preferred_link_deck_name="Yotsuba&!",
@@ -2522,7 +2818,9 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             self.assertEqual(queries, ["Yotsuba&!"])
 
             # Switch to import mode restores normal Importer UI
+            self.assertEqual(dlg.link_sync_check.text(), "Already in Jiten Sync")
             dlg.exit_link_mode()
+            self.assertTrue(dlg.link_sync_check.isHidden())
             self.assertEqual(dlg.windowTitle(), "Import from Jiten")
             self.assertTrue(dlg._link_banner.isHidden())
             self.assertFalse(dlg.import_btn.isHidden())
@@ -2537,9 +2835,10 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
             self.assertIn("My Bake Deck", dlg._link_banner_label.text())
             self.assertEqual(queries[-1], "Bakemonogatari")
 
+            self.assertTrue(dlg.link_sync_check.isChecked())
             dlg._link_clicked()
             self.assertEqual(link_calls, [(10, 30, "My Bake Deck", None)])
-            self.assertEqual(notices, ["Linked to My Bake Deck."])
+            self.assertEqual(notices, ["Linked to My Bake Deck. Added 30 to Jiten Sync."])
 
     def test_field_mapping_dialog_defaults_blank_and_validates(self):
         from jiten_suite.importer.field_map_ui import FieldMappingDialog
@@ -2635,6 +2934,17 @@ class DeckAndPreviewDialogTests(unittest.TestCase):
         self.assertFalse(dlg.pager_widget.isHidden())
         self.assertEqual(dlg.page_label.text(), "Page 1 / 2")
         self.assertTrue(dlg.next_btn.isEnabled())
+
+        # Next right after typing shows the first page of the new search, and turns the page otherwise.
+        offsets = []
+        dlg.on_fetch_decks = lambda query, done: (offsets.append(query["offset"]), fake_fetch(query, done))
+        dlg.search_edit.setText("cat")
+        dlg._next_page()
+        self.assertFalse(dlg._search_timer.isActive())
+        dlg._next_page()
+        self.assertEqual(offsets, [0, dlg._page_size])
+        dlg.on_fetch_decks = fake_fetch
+        dlg.search_edit.setText("")
 
         # Switch to Study Decks (25 items returned at once): pager is hidden and link set is loaded once (not 25x).
         batch_calls = 0

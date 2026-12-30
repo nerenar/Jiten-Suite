@@ -466,6 +466,10 @@ class ProfileCache:
         self.last_error = None
         return added
 
+    def has_data(self) -> bool:
+        """True once Jiten has answered for this account."""
+        return self.known_words is not None or bool(self.history) or any(tab.decks for tab in self.tabs.values())
+
     def clear_history(self) -> None:
         """Clears saved daily/weekly baseline snapshots while keeping cached deck lists."""
         self.history.clear()
@@ -516,22 +520,39 @@ class CacheStore:
 
     def __init__(self, root_dir: str):
         self.root_dir = root_dir
+        self._unsaved: dict[str, dict[str, Any]] = {}  # {path: data} of an account that has only failed so far.
 
     def _path(self, profile_name: str) -> str:
         return os.path.join(self.root_dir, f"coverage_cache_{_profile_slug(profile_name)}.json")
 
-    def load(self, profile_name: str, account_key_id: str) -> ProfileCache:
-        path = self._path(profile_name)
+    @staticmethod
+    def _read(path: str) -> dict[str, Any]:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 parsed = json.load(handle)
         except (OSError, ValueError):
-            return ProfileCache(account_key_id=account_key_id)
-        cache = ProfileCache.from_dict(parsed)
-        if cache.account_key_id != account_key_id:
-            return ProfileCache(account_key_id=account_key_id)
-        return cache
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def load(self, profile_name: str, account_key_id: str) -> ProfileCache:
+        path = self._path(profile_name)
+        for data in (self._read(path), self._unsaved.get(path) or {}):
+            if str(data.get("account_key_id") or "") == account_key_id:
+                return ProfileCache.from_dict(data)
+        return ProfileCache(account_key_id=account_key_id)
 
     def save(self, profile_name: str, cache: ProfileCache) -> None:
-        payload = json.dumps(cache.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        write_atomic(self._path(profile_name), payload)
+        """Saves the cache, but never replaces another account's data with an empty one.
+
+        A mistyped API key looks like a new account, and its error would otherwise wipe the saved history.
+        """
+        path = self._path(profile_name)
+        data = cache.to_dict()
+        if not cache.has_data():
+            saved = ProfileCache.from_dict(self._read(path))
+            if saved.account_key_id != cache.account_key_id and saved.has_data():
+                self._unsaved[path] = data
+                return
+        self._unsaved.pop(path, None)
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        write_atomic(path, payload)

@@ -119,6 +119,7 @@ class RepositionPlan:
     ordered: list[RepositionItem] = field(default_factory=list)
     include_subdecks: bool = True
     summary: str = ""  # Shown above the preview instead of the frequency list counts.
+    unmatched_reasons: dict[str, int] = field(default_factory=dict)  # {reason: cards}
 
 
 @dataclass

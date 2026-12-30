@@ -1295,6 +1295,7 @@ class DeckUpdateController:
             on_unlink=on_unlink,
             on_set_ignore=on_set_ignore,
             coverage_enabled=settings.coverage.enabled,
+            is_in_sync=lambda: self.host.is_in_sync(link.anki_deck_id),
             notetypes=self.host.list_anki_notetypes(),
             saved_notetype_maps=dict(settings.importer.custom_note_type_maps),
             on_set_notetype=on_set_notetype,

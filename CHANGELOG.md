@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5
+
+- The i+1 sort now says why a card couldn't be sorted, instead of always "no sentence".
+- The reorder window remembers your last sort and frequency list.
+- Cards with no unknown words (i+0) are now sorted by frequency too.
+- When linking a deck, you can now add it to Jiten Sync at the same time.
+- Various bug fixes and minor UI improvements.
+
 ## 1.0.4
 
 - Reorder new cards by fewest unknown words (i+1) in your own sentences.

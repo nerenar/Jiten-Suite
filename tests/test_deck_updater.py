@@ -9,10 +9,11 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from jiten_suite.client import ORDER_RANDOM, MediaDeck
+from jiten_suite.client import ORDER_RANDOM, DeckPage, MediaDeck
 from jiten_suite.coverage.cache import ProfileCache
 from jiten_suite.coverage.render import render_widget
 from jiten_suite.imported_decks import ImportedDeckLink, ImportedDeckStore
@@ -136,6 +137,19 @@ def _build_apkg_bytes(rows: list[tuple[int, list[str], str]]) -> bytes:
     finally:
         if os.path.exists(db_path):
             os.unlink(db_path)
+
+
+def _export_apkg(col: Any, path: str, did: int) -> None:
+    """Exports a deck without scheduling or media, on any supported Anki."""
+    from anki.collection import DeckIdLimit
+
+    try:
+        from anki.collection import ExportAnkiPackageOptions
+    except ImportError:  # Anki 23.10 takes the options one by one.
+        kwargs: dict[str, Any] = {"with_scheduling": False, "with_media": False, "legacy_support": True}
+    else:
+        kwargs = {"options": ExportAnkiPackageOptions(legacy=True)}
+    col.export_anki_package(out_path=path, limit=DeckIdLimit(did), **kwargs)
 
 
 class _ImmediateQueryOp:
@@ -1054,7 +1068,6 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
         return ctrl
 
     def test_importing_a_linked_deck_again_makes_a_separate_deck(self) -> None:
-        from anki.collection import DeckIdLimit, ExportAnkiPackageOptions
         from jiten_suite.importer import controller as controller_module
 
         def jiten_download() -> bytes:
@@ -1067,9 +1080,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                     note["Front"] = word
                     source.add_note(note, did)
                 path = os.path.join(tmp, "show.apkg")
-                source.export_anki_package(
-                    out_path=path, options=ExportAnkiPackageOptions(legacy=True), limit=DeckIdLimit(did)
-                )
+                _export_apkg(source, path, did)
                 source.close()
                 with open(path, "rb") as file:
                     return file.read()
@@ -1719,20 +1730,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                 n.fields = ["犬", "いぬ"]
                 src_col.add_note(n, src_did)
                 apkg_path = os.path.join(tmp, "shared.apkg")
-                from anki.collection import ExportAnkiPackageOptions
-                from anki.decks import DeckId
-                from anki.exporting import DeckIdLimit
-
-                src_col.export_anki_package(
-                    out_path=apkg_path,
-                    options=ExportAnkiPackageOptions(
-                        with_scheduling=False,
-                        with_deck_configs=False,
-                        with_media=False,
-                        legacy=True,
-                    ),
-                    limit=DeckIdLimit(DeckId(src_did)),
-                )
+                _export_apkg(src_col, apkg_path, src_did)
             finally:
                 src_col.close()
 
@@ -2004,17 +2002,7 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
                         n.fields[i] = val
                     src_col.add_note(n, src_did)
                 apkg_path = os.path.join(tmp, "nhk.apkg")
-                from anki.collection import ExportAnkiPackageOptions
-                from anki.decks import DeckId
-                from anki.exporting import DeckIdLimit
-
-                src_col.export_anki_package(
-                    out_path=apkg_path,
-                    options=ExportAnkiPackageOptions(
-                        with_scheduling=False, with_deck_configs=False, with_media=False, legacy=True
-                    ),
-                    limit=DeckIdLimit(DeckId(src_did)),
-                )
+                _export_apkg(src_col, apkg_path, src_did)
                 with open(apkg_path, "rb") as handle:
                     raw_apkg = handle.read()
             finally:
@@ -2654,6 +2642,243 @@ class DeckUpdaterCollectionTests(unittest.TestCase):
 
 
 @unittest.skipIf(Collection is None, "anki not installed")
+class LinkedDeckSyncAndRemovalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.col = Collection(os.path.join(self._tmp.name, "collection.anki2"))
+        self.addCleanup(self.col.close)
+
+    def _model(self, name: str, fields: list[str]) -> dict:
+        model = self.col.models.new(name)
+        for field in fields:
+            self.col.models.add_field(model, self.col.models.new_field(field))
+        template = self.col.models.new_template("Card 1")
+        template["qfmt"] = f"{{{{{fields[0]}}}}}"
+        self.col.models.add_template(model, template)
+        self.col.models.add(model)
+        return self.col.models.by_name(name)
+
+    def _deck(self, name: str, *models: dict) -> int:
+        did = int(self.col.decks.id(name))
+        for model in models:
+            note = self.col.new_note(model)
+            note.fields = [f"{name} {field}" for field in self.col.models.field_names(model)]
+            self.col.add_note(note, did)
+        return did
+
+    def test_removal_matches_words_without_a_reading_like_adding_does(self) -> None:
+        mine = self._model("Mine", ["Word"])
+        did = int(self.col.decks.id("Deck"))
+        link = ImportedDeckLink(anki_deck_id=did, jiten_deck_id=1, anki_deck_name="Deck",
+                                target_notetype_id=int(mine["id"]), field_map={"Word": "Expression"})
+
+        def incoming(*words: tuple[str, str, int]) -> list[IncomingNote]:
+            return [IncomingNote("Lapis (Jiten)", ["Expression"], {"Expression": word}, [], word, reading,
+                                 id_key=make_id_key(wid, 0) if wid else None, text_key=make_text_key(word, reading))
+                    for word, reading, wid in words]
+
+        first = plan_deck_update(self.col, link, incoming(("猫", "ねこ", 0), ("犬", "いぬ", 0)))
+        result = apply_deck_update(self.col, first, remove_unstudied=False)
+        link.imported_note_ids = list(result.added_note_ids)
+        link.imported_word_keys = list(result.added_word_keys)
+        link.imported_note_hashes = dict(result.added_note_hashes)
+
+        for ids in ((10, 11), (0, 0)):  # Whether or not Jiten's download has word IDs by now.
+            plan = plan_deck_update(self.col, link, incoming(("猫", "ねこ", ids[0]), ("犬", "いぬ", ids[1])))
+            self.assertEqual((plan.to_add, plan.to_remove), ([], []))
+            plan = plan_deck_update(self.col, link, incoming(("猫", "ねこ", ids[0])))
+            self.assertEqual([note.word for note in plan.to_remove], ["犬"])  # Still removes words that are gone.
+
+    def test_unlinking_from_the_gear_menu_asks_first(self) -> None:
+        from jiten_suite.importer.controller import ImporterController
+
+        did, other = self._deck("Mine"), self._deck("Other")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "links.json"))
+            gen, messages, settings = [1], [], Settings(api_key="k", setup_done=True)
+            ctrl = ImporterController(
+                mw=SimpleNamespace(col=self.col), cover_cache=None, get_settings=lambda: settings,
+                save_settings=lambda _s: None, get_profile_gen=lambda: gen[0], anki_closing=lambda: False,
+                open_settings=lambda: None, run_background=lambda *_a: None, get_profile_name=lambda: "User 1",
+                imported_store=store, notify=lambda message, _ms: messages.append(message))
+
+            def linked() -> set[int]:
+                return {link.anki_deck_id for link in store.load("User 1")}
+
+            def unlink(answer) -> list[str]:
+                messages.clear()
+                with patch("jiten_suite.importer.update_ui.confirm_unlink", side_effect=answer):
+                    ctrl.confirm_and_unlink(did)
+                return list(messages)
+
+            def relink_while_asking(*_a, **_k) -> bool:
+                store.record("User 1", ImportedDeckLink(anki_deck_id=other, jiten_deck_id=5, anki_deck_name="Other"))
+                return True
+
+            def switch_profile(*_a, **_k) -> bool:
+                gen[0] += 1
+                return True
+
+            store.record("User 1", ImportedDeckLink(anki_deck_id=did, jiten_deck_id=5, anki_deck_name="Mine"))
+            self.assertEqual((unlink([False]), linked()), ([], {did}))
+            self.assertEqual((unlink(switch_profile), linked()), ([], {did}))
+            ctrl._import_inflight = True
+            self.assertIn("already running", unlink(AssertionError("asked while busy"))[0])
+            ctrl._import_inflight = False
+            self.assertEqual((unlink([True]), linked()), (["Unlinked from Jiten."], set()))
+            self.assertEqual(unlink(AssertionError("asked without a link")), [])
+
+            # The Jiten deck moved to another Anki deck in the meantime, so that link stays.
+            store.record("User 1", ImportedDeckLink(anki_deck_id=did, jiten_deck_id=5, anki_deck_name="Mine"))
+            self.assertIn("Nothing was unlinked", unlink(relink_while_asking)[0])
+            self.assertEqual(linked(), {other})
+
+    def test_an_open_importer_shows_when_a_deck_is_unlinked(self) -> None:
+        from aqt.qt import QApplication
+
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.importer.ui import ImporterDialog
+
+        self._app = QApplication.instance() or QApplication([])
+        did = self._deck("Mine")
+        page = DeckPage(decks=[MediaDeck(5, 1, "Mine", unique_word_count=9)], total_items=1, page_size=10, offset=0)
+        nothing = lambda *_a, **_k: None  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ImportedDeckStore(os.path.join(tmp, "links.json"))
+            store.record("User 1", ImportedDeckLink(anki_deck_id=did, jiten_deck_id=5, anki_deck_name="Mine"))
+            settings = Settings(api_key="k", setup_done=True)
+            ctrl = ImporterController(
+                mw=SimpleNamespace(col=self.col), cover_cache=None, get_settings=lambda: settings,
+                save_settings=nothing, get_profile_gen=lambda: 1, anki_closing=lambda: False,
+                open_settings=nothing, run_background=nothing, get_profile_name=lambda: "User 1",
+                imported_store=store, notify=nothing)
+            dlg = ctrl._dialog = ImporterDialog(
+                None, settings, on_open_settings=nothing, on_fetch_decks=lambda _query, done: done(page, None),
+                on_fetch_detail=nothing, on_count=nothing, on_get_cached_count=nothing, on_get_cached_detail=nothing,
+                on_load_cover=nothing, on_import=nothing, on_save_prefs=nothing,
+                on_get_link=ctrl._get_link_for_jiten_deck, on_get_linked_ids=ctrl._get_linked_jiten_ids)
+            self.addCleanup(dlg.close)
+            dlg._selected_target = page.decks[0]
+            dlg.refresh_links()
+
+            def shown() -> tuple[str, bool]:
+                return dlg.link_btn.text(), dlg._row_widgets[5].in_anki_badge.isHidden()
+
+            self.assertEqual(shown(), ("Linked deck…", False))
+            with patch("jiten_suite.importer.update_ui.confirm_unlink", return_value=True):
+                ctrl.confirm_and_unlink(did)
+            self.assertEqual(shown(), ("Link existing deck…", True))
+
+    def test_linked_decks_can_be_added_to_sync(self) -> None:
+        from aqt.qt import QApplication
+
+        from jiten_suite.importer.controller import ImporterController
+        from jiten_suite.settings import DeckSync
+
+        self._app = QApplication.instance() or QApplication([])
+
+        lapis = self._model("Lapis (Jiten)", ["Expression", "ExpressionFurigana", "ExpressionReading"])
+        mine = self._model("Mine", ["Word", "Meaning"])
+        jiten = self._deck("Jiten", lapis)
+        custom = self._deck("Custom", mine)
+        mixed = self._deck("Mixed", lapis, mine)
+        empty = self._deck("Empty")
+        child = self._deck("Jiten::Child", lapis)
+        saved = [Settings(api_key="k", setup_done=True)]
+        ctrl = ImporterController(
+            mw=SimpleNamespace(col=self.col), cover_cache=None, get_settings=lambda: Settings.from_config(saved[0].to_config()),
+            save_settings=lambda s: saved.__setitem__(0, s), get_profile_gen=lambda: 1, anki_closing=lambda: False,
+            open_settings=lambda: None, run_background=lambda *_a: None, get_profile_name=lambda: "User 1")
+
+        def decks() -> dict[int, dict[str, tuple[str, str]]]:
+            return {d.deck_id: {m.name: (m.word_field, m.reading_field) for m in d.note_types.values()} for d in saved[0].decks}
+
+        self.assertEqual({ctrl._sync_state(did) for did in (jiten, custom, child)}, {"available"})
+        with patch("jiten_suite.sync.ui.DeckDialog", side_effect=AssertionError("Jiten's own fields need no questions")):
+            self.assertIn("Run Jiten Sync to preview", ctrl._add_linked_deck_to_sync(jiten, None))
+            self.assertIn("no cards yet", ctrl._add_linked_deck_to_sync(empty, None))
+            self.assertEqual(ctrl._add_linked_deck_to_sync(child, None), "")  # Already covered by its parent.
+        lapis_fields = {"Lapis (Jiten)": ("Expression", "ExpressionReading")}
+        self.assertEqual(decks(), {jiten: lapis_fields})
+        self.assertEqual((ctrl._sync_state(jiten), ctrl._sync_state(child)), ("synced", "synced"))
+        self.assertEqual([ctrl.is_in_sync(did) for did in (jiten, child, custom)], [True, True, False])
+
+        opened = []
+
+        def dialog(accept: bool):
+            def run(self_dialog) -> bool:
+                opened.append(self_dialog)
+                rows = {row["name"]: row for row in self_dialog._rows}
+                rows["Mine"]["check"].setChecked(True)
+                rows["Mine"]["word"].setCurrentIndex(rows["Mine"]["word"].findData("Word"))
+                if accept:
+                    self_dialog._accept()
+                return accept
+            return patch("jiten_suite.sync.ui.DeckDialog.exec", run)
+
+        with dialog(False):
+            self.assertEqual(ctrl._add_linked_deck_to_sync(custom, None), "Not added to Jiten Sync.")
+        self.assertEqual(list(decks()), [jiten])
+        with dialog(True):
+            ctrl._add_linked_deck_to_sync(custom, None)
+            ctrl._add_linked_deck_to_sync(mixed, None)
+        self.assertEqual([d.deck_combo.currentData() for d in opened], [custom, custom, mixed])
+        self.assertEqual(decks()[custom], {"Mine": ("Word", "")})
+        self.assertEqual(decks()[mixed], {"Mine": ("Word", ""), **lapis_fields})
+
+        # The deck being linked can't be swapped for another one.
+        self.assertEqual({(d.deck_combo.count(), d.deck_combo.isEnabled()) for d in opened}, {(1, False)})
+
+        # Inside a synced deck that has no fields for its cards, so Sync would skip them.
+        skipped = self._deck("Jiten::Skipped", mine)
+        partly = self._deck("Jiten::Partly", lapis, mine)
+        self.assertEqual({ctrl._sync_state(did) for did in (jiten, skipped, partly)}, {"available"})
+        # The unlink prompt only says a deck stays in Sync if some of its cards do sync.
+        self.assertEqual([ctrl.is_in_sync(did) for did in (jiten, skipped, partly)], [True, False, True])
+        self.assertEqual(ctrl._sync_state(child), "synced")
+        opened.clear()
+        with dialog(True):
+            ctrl._add_linked_deck_to_sync(skipped, None)
+            ctrl._add_linked_deck_to_sync(partly, None)
+        self.assertEqual([[row["name"] for row in d._rows] for d in opened], [["Mine"], ["Mine"]])
+        self.assertIn("has no fields for these cards", opened[0].overlap_label.text())
+        self.assertEqual((decks()[skipped], decks()[partly]), ({"Mine": ("Word", "")},) * 2)
+        self.assertEqual({ctrl._sync_state(did) for did in (skipped, partly)}, {"synced"})
+
+        self.assertEqual(ctrl._sync_state(jiten), "synced")  # Its subdecks have the fields it lacks.
+
+        # A deck that's in Sync itself gets the missing fields, not a second entry.
+        self._deck("Jiten", mine)
+        self.assertEqual(ctrl._sync_state(jiten), "available")
+        with dialog(True):
+            ctrl._add_linked_deck_to_sync(jiten, None)
+        self.assertEqual([d.deck_id for d in saved[0].decks].count(jiten), 1)
+        self.assertEqual(decks()[jiten], {**lapis_fields, "Mine": ("Word", "")})
+        self.assertEqual(ctrl._sync_state(jiten), "synced")
+
+        # Linking one subdeck never starts syncing the others.
+        parent = self._deck("Parent", mine)
+        first, second = self._deck("Parent::First", lapis), self._deck("Parent::Second", lapis)
+        with dialog(True):
+            ctrl._add_linked_deck_to_sync(self._deck("Parent::Mine", mine), None)
+        saved[0].decks.append(DeckSync(parent, "Parent", dict(saved[0].decks[-1].note_types)))
+        with patch("jiten_suite.sync.ui.DeckDialog", side_effect=AssertionError("Jiten's own fields need no questions")):
+            self.assertIn("Run Jiten Sync to preview", ctrl._add_linked_deck_to_sync(first, None))
+        self.assertEqual((decks()[parent], decks()[first]), ({"Mine": ("Word", "")}, lapis_fields))
+        self.assertEqual((ctrl._sync_state(first), ctrl._sync_state(second)), ("synced", "available"))
+
+        # Jiten's own note type needs no questions here either.
+        self._deck("Custom::Lapis", lapis)
+        with patch("jiten_suite.sync.ui.DeckDialog", side_effect=AssertionError("Jiten's own fields need no questions")):
+            ctrl._add_linked_deck_to_sync(custom, None)
+        self.assertEqual(decks()[custom], {"Mine": ("Word", ""), **lapis_fields})
+
+        saved[0].sync_enabled = False
+        self.assertEqual(ctrl._sync_state(custom), "")
+        self.assertFalse(ctrl.is_in_sync(custom))
+
+
 class JitenOrderUpdateTests(unittest.TestCase):
     """Deck updates keep untouched New cards in Jiten's order."""
 

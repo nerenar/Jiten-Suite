@@ -13,6 +13,7 @@ from aqt.qt import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListView,
     QListWidget,
     QMenu,
     QMessageBox,
@@ -28,7 +29,7 @@ from ..client import MEDIA_TYPE_LABELS, CustomFrequencyList
 from ..qt_helpers import fit_combo, form_layout, qt_enum as _enum, set_form_row_visible, wrap_label
 from ..settings import DeckToolsSettings
 from .frequency import RepositionPlan, RepositionResult
-from .sentence_order import SentenceProgress
+from .sentence_order import SentenceProgress, reasons_text
 from .suspend import (
     CATEGORY_LABELS,
     CATEGORY_ORDER,
@@ -42,6 +43,7 @@ _DELETE_ON_CLOSE = _enum(Qt, "WidgetAttribute", "WA_DeleteOnClose")
 _MSG_YES = _enum(QMessageBox, "StandardButton", "Yes")
 
 MAX_PREVIEW_ROWS = 500
+MAX_REORDER_ROWS = 5_000  # Enough for the unsorted cards at the end to show in almost any deck.
 MAX_PREVIEW_SENTENCE = 40
 SORT_FREQUENCY = "frequency"
 SORT_SENTENCE = "sentence"
@@ -516,6 +518,8 @@ class ReorderFrequencyDialog(QDialog):
         on_field_chosen: Callable[[int, str], None] | None = None,
         on_cancel_preview: Callable[[], None] | None = None,
         get_progress: Callable[[], SentenceProgress | None] | None = None,
+        saved_order: dict[str, str] | None = None,
+        on_order_chosen: Callable[[str, str], None] | None = None,
     ):
         super().__init__(parent)
         self._decks = decks
@@ -528,6 +532,8 @@ class ReorderFrequencyDialog(QDialog):
         self._on_field_chosen = on_field_chosen
         self._on_cancel_preview = on_cancel_preview
         self._get_progress = get_progress
+        self._on_order_chosen = on_order_chosen
+        self._wanted_custom_list = ""  # The last used custom list, until the lists have loaded.
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(250)
         self._progress_timer.timeout.connect(self._show_progress)
@@ -545,6 +551,9 @@ class ReorderFrequencyDialog(QDialog):
         self.setAttribute(_DELETE_ON_CLOSE, True)
 
         self._build(initial_deck_id)
+        self._restore_order(saved_order or {})
+        self.sort_combo.currentIndexChanged.connect(self._save_sort)
+        self.source_combo.currentIndexChanged.connect(self._save_source)
         if self._has_api_key and self._on_fetch_custom_lists is not None:
             self._load_custom_lists()
 
@@ -622,6 +631,10 @@ class ReorderFrequencyDialog(QDialog):
         root.addWidget(self.progress_bar)
 
         self.preview_list = QListWidget()
+        # Wraps long rows, since the unknown words are at the end.
+        self.preview_list.setWordWrap(True)
+        self.preview_list.setHorizontalScrollBarPolicy(_enum(Qt, "ScrollBarPolicy", "ScrollBarAlwaysOff"))
+        self.preview_list.setResizeMode(_enum(QListView, "ResizeMode", "Adjust"))
         root.addWidget(self.preview_list, 1)
 
         footer = QHBoxLayout()
@@ -662,6 +675,26 @@ class ReorderFrequencyDialog(QDialog):
         has_subdecks = _deck_has_subdecks(self._decks, self._current_deck_id())
         self.subdecks_check.setVisible(has_subdecks)
         self.gather_hint.setVisible(has_subdecks and self.subdecks_check.isChecked())
+
+    def _restore_order(self, saved: dict[str, str]) -> None:
+        """Selects the sort order and frequency list used last time."""
+        source = str(saved.get("source") or "")
+        if source.startswith("custom:"):
+            self._wanted_custom_list = source
+        status = self.status_label.text()
+        self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(source)))
+        self.sort_combo.setCurrentIndex(max(0, self.sort_combo.findData(saved.get("sort"))))
+        if self._can_preview():
+            self.status_label.setText(status)  # Not "Options changed", since the user hasn't changed anything yet.
+
+    def _save_sort(self, *_args: Any) -> None:
+        if self._on_order_chosen is not None:
+            self._on_order_chosen("sort", str(self.sort_combo.currentData()))
+
+    def _save_source(self, *_args: Any) -> None:
+        self._wanted_custom_list = ""
+        if self._on_order_chosen is not None:
+            self._on_order_chosen("source", str(self.source_combo.currentData()))
 
     def _sorts_by_sentence(self) -> bool:
         return self.sort_combo.currentData() == SORT_SENTENCE
@@ -727,6 +760,7 @@ class ReorderFrequencyDialog(QDialog):
                 self.source_combo.removeItem(idx)
         self.source_combo.blockSignals(False)
         self._custom_lists_loaded = False
+        self._wanted_custom_list = ""
         self._invalidate_plan()
         self._load_custom_lists()
 
@@ -748,7 +782,10 @@ class ReorderFrequencyDialog(QDialog):
                 self.source_combo.blockSignals(True)
                 for idx, item in enumerate(lists):
                     self.source_combo.insertItem(idx, item.name, f"custom:{item.list_id}")
-                restore_idx = self.source_combo.findData(prev_data)
+                restore_idx = self.source_combo.findData(self._wanted_custom_list or prev_data)
+                if restore_idx < 0 or self._loading or self._plan is not None:  # Don't change a preview's list.
+                    restore_idx = self.source_combo.findData(prev_data)
+                self._wanted_custom_list = ""
                 if restore_idx >= 0:
                     self.source_combo.setCurrentIndex(restore_idx)
                 self.source_combo.blockSignals(False)
@@ -830,8 +867,9 @@ class ReorderFrequencyDialog(QDialog):
         total_noun = "card" if plan.total_new_cards == 1 else "cards"
         if plan.matched_count == 0 and plan.summary:
             self.status_label.setText(
-                "No Japanese sentences found in this field. Try another one."
+                f"No Japanese words found in this field{reasons_text(plan.unmatched_reasons)}. Try another one."
             )
+            self._list_cards(plan)
             self.apply_btn.setEnabled(False)
             return
         if plan.matched_count == 0:
@@ -839,6 +877,7 @@ class ReorderFrequencyDialog(QDialog):
                 f'Scanned {plan.total_new_cards:,} new {total_noun} in "{plan.deck_name}", '
                 f"but none matched {plan.source_label}."
             )
+            self._list_cards(plan)
             self.apply_btn.setEnabled(False)
             return
 
@@ -852,21 +891,25 @@ class ReorderFrequencyDialog(QDialog):
             or f"Matched {plan.matched_count:,} of {plan.total_new_cards:,} new {total_noun} using {plan.source_label}{unmatched_part}."
         )
 
-        for idx, item in enumerate(plan.ordered[:MAX_PREVIEW_ROWS], start=1):
+        self._list_cards(plan)
+        self.apply_btn.setText(f"Reorder {plan.total_new_cards:,} {total_noun}")
+        self.apply_btn.setEnabled(True)
+
+    def _list_cards(self, plan: RepositionPlan) -> None:
+        rows = []
+        for idx, item in enumerate(plan.ordered[:MAX_REORDER_ROWS], start=1):
             label = item.word or f"Card {item.card_id}"
             if plan.summary and len(label) > MAX_PREVIEW_SENTENCE:
                 label = label[:MAX_PREVIEW_SENTENCE] + "…"
             reading_part = f" ({item.reading})" if item.reading and item.reading != item.word else ""
             tmpl_part = f" [{item.template_name}]" if item.template_name else ""
             rank_part = item.detail or (f"Jiten #{item.rank:,}" if item.rank is not None else "unmatched")
-            self.preview_list.addItem(f"New #{idx:,} · {label}{reading_part}{tmpl_part} ({rank_part})")
-        if len(plan.ordered) > MAX_PREVIEW_ROWS:
-            extra = len(plan.ordered) - MAX_PREVIEW_ROWS
+            rows.append(f"New #{idx:,} · {label}{reading_part}{tmpl_part} ({rank_part})")
+        if len(plan.ordered) > MAX_REORDER_ROWS:
+            extra = len(plan.ordered) - MAX_REORDER_ROWS
             extra_noun = "card" if extra == 1 else "cards"
-            self.preview_list.addItem(f"…and {extra:,} more {extra_noun}")
-
-        self.apply_btn.setText(f"Reorder {plan.total_new_cards:,} {total_noun}")
-        self.apply_btn.setEnabled(True)
+            rows.append(f"…and {extra:,} more {extra_noun}")
+        self.preview_list.addItems(rows)
 
     def _apply_clicked(self) -> None:
         if self._plan is None or not self._plan.ordered:

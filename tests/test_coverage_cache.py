@@ -7,9 +7,10 @@ import tempfile
 import unittest
 
 from jiten_suite.client import KnownWordAmounts, MediaDeck
-from jiten_suite.coverage.cache import CacheStore, ProfileCache
+from jiten_suite.coverage.cache import CacheStore, DaySnapshot, ProfileCache
 from jiten_suite.covers import CoverCache
 from jiten_suite.importer.cache import SessionCache
+from jiten_suite.settings import Settings
 
 
 class CoverageAndSharedCacheTests(unittest.TestCase):
@@ -39,6 +40,78 @@ class CoverageAndSharedCacheTests(unittest.TestCase):
             self.assertEqual(other_profile.tabs, {})
             other_account = store.load("Main Profile", "acct_2")
             self.assertEqual(other_account.tabs, {})
+
+    def test_a_mistyped_key_keeps_the_saved_history(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from jiten_suite.client import DeckPage, JitenClient, JitenError
+        from jiten_suite.coverage.controller import CoverageController
+
+        good, typo, other = (Settings(api_key=key, setup_done=True) for key in ("good", "typo", "other"))
+        for settings in (good, typo, other):
+            settings.coverage.show_thumbnails = False
+        live = [good]
+        asked = []
+
+        def answer(client, result):
+            asked.append(client.api_key)
+            if client.api_key == "typo":
+                raise JitenError("auth", "Jiten rejected your API key.")
+            return result
+
+        def run(work, ok, fail):
+            try:
+                result = work()
+            except Exception as error:
+                fail(error)
+            else:
+                ok(result)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(JitenClient, "media_decks", lambda c, **_k: answer(c, DeckPage([], 0))), \
+                patch.object(JitenClient, "known_word_amounts", lambda c: answer(c, KnownWordAmounts(young=5))):
+            def controller() -> CoverageController:
+                return CoverageController(
+                    mw=SimpleNamespace(col=None, state="review"), cache_store=CacheStore(tmp),
+                    cover_cache=CoverCache(tmp), get_settings=lambda: live[0], save_settings=lambda _s: None,
+                    get_profile_name=lambda: "User 1", get_profile_gen=lambda: 1, anki_closing=lambda: False,
+                    open_settings=lambda: None, notify=lambda *_a: None, schedule=lambda *_a: None,
+                    run_background=run, on_status_changed=lambda: None)
+
+            def change(ctrl: CoverageController, settings: Settings) -> None:
+                previous, live[0] = live[0], settings
+                ctrl.on_settings_saved(previous, settings)
+
+            saved = ProfileCache(account_key_id=good.account_key_id, known_words=KnownWordAmounts(young=5))
+            saved.history["2026-12-20"] = DaySnapshot("2026-12-20", known_total=2)
+            CacheStore(tmp).save("User 1", saved)
+
+            ctrl = controller()
+            change(ctrl, typo)
+            self.assertIn("rejected your API key", ctrl.status_text())  # Still says what's wrong.
+            count = len(asked)
+            ctrl.refresh()
+            self.assertEqual(len(asked), count)  # And doesn't keep asking Jiten with a bad key.
+            typo.coverage.default_tab = "in_anki"  # Nothing to fetch, so this saves without asking Jiten.
+            typo.coverage.show_known_words = False
+            ctrl.refresh(force=True, tab="in_anki")
+            self.assertIn("2026-12-20", CacheStore(tmp).load("User 1", good.account_key_id).history)
+
+            change(ctrl, good)
+            self.assertIn("2026-12-20", ctrl._load_cache(good).history)
+            self.assertNotIn("rejected", ctrl.status_text())
+
+            change(ctrl, typo)
+            ctrl = controller()  # Restarted before fixing the key.
+            ctrl.refresh()
+            self.assertIn("rejected your API key", ctrl.status_text())
+            change(ctrl, good)
+            self.assertIn("2026-12-20", ctrl._load_cache(good).history)
+
+            change(ctrl, other)  # A different account that works still starts its own history.
+            self.assertEqual(CacheStore(tmp).load("User 1", other.account_key_id).known_words.young, 5)
+            self.assertNotIn("2026-12-20", ctrl._load_cache(other).history)
 
     def test_daily_delta_same_day_and_next_day_rollover(self) -> None:
         cache = ProfileCache(account_key_id="acct_1")

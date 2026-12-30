@@ -500,13 +500,11 @@ class ImporterTests(unittest.TestCase):
                 raise ValueError('Protocol message ImportAnkiPackageOptions has no "with_deck_configs" field.')
             return real_options(**kwargs)
 
-        with (
-            patch.object(anki.collection, "ImportAnkiPackageOptions"),
-            patch.object(pb2, "ImportAnkiPackageOptions", old_options),
-        ):
+        if hasattr(anki.collection, "ImportAnkiPackageOptions"):
+            self.addCleanup(setattr, anki.collection, "ImportAnkiPackageOptions", real_options)
             del anki.collection.ImportAnkiPackageOptions
+        with patch.object(pb2, "ImportAnkiPackageOptions", old_options):
             check(_default_import_request("/tmp/deck.apkg"))
-        self.assertIs(anki.collection.ImportAnkiPackageOptions, real_options)
 
 
 class MediaClientTests(unittest.TestCase):
@@ -781,7 +779,7 @@ class MediaClientTests(unittest.TestCase):
             )
             ok, msg = ctrl._link_existing_deck(201, 30, "Anime::Spongebob - Volume 1", parent_jiten_deck_id=200)
             self.assertTrue(ok)
-            self.assertIn("Added to Jiten Coverage (In Anki)", msg)
+            self.assertIn("Added to Jiten Coverage", msg)
             self.assertEqual(notified, [201])
             saved = store.load("User 1")
             self.assertEqual(len(saved), 1)
@@ -863,6 +861,7 @@ class MediaClientTests(unittest.TestCase):
             {
                 "userStudyDeckId": 10,
                 "deckType": 4,  # MediaGroup (Franchise)
+                "groupKind": 1,
                 "name": "Frieren Franchise",
                 "title": "葬送のフリーレン",
                 "romajiTitle": "Sousou no Frieren",
@@ -894,7 +893,10 @@ class MediaClientTests(unittest.TestCase):
         self.assertEqual(len(page.decks), 2)
         grp, smart = page.decks
         self.assertEqual(grp.study_deck_id, 10)
-        self.assertEqual(grp.media_label, "Media group")
+        self.assertEqual(grp.media_label, "Franchise")
+        labels = [MediaDeck.from_study_deck_api({"deckType": 4, "title": "X", **kind}).media_label
+                  for kind in ({"groupKind": 2}, {"groupKind": 3}, {}, {"groupKind": None})]
+        self.assertEqual(labels, ["Series", "Series", "Media group", "Media group"])
         self.assertTrue(grp.has_example_sentences)
         self.assertAlmostEqual(grp.coverage, 50.0)
         self.assertAlmostEqual(grp.young_coverage, 5.0)

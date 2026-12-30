@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Callable
 
 from aqt.qt import (
@@ -151,6 +152,38 @@ def _tab_subtitle(text: str) -> QLabel:
     label.setTextFormat(_PLAIN_TEXT)
     label.setStyleSheet("color: palette(placeholder-text); margin-left: 20px; margin-bottom: 2px;")
     return label
+
+
+def _merge_outside_decks(
+    current: list[DeckSync], saved: list[dict[str, Any]], outside: list[DeckSync]
+) -> list[DeckSync]:
+    """Applies deck changes made outside Settings and keeps the unsaved ones made in it."""
+    if [d.to_config() for d in current] == saved:
+        return list(outside)
+    saved_by_id = {d["deck_id"]: d for d in saved}
+    outside_by_id = {d.deck_id: d for d in outside}
+    merged = []
+    for deck in current:
+        before = saved_by_id.get(deck.deck_id)
+        theirs = outside_by_id.get(deck.deck_id)
+        if theirs is None:
+            if before is None:
+                merged.append(deck)
+        elif deck.to_config() == before:
+            merged.append(theirs)
+        elif theirs.to_config() == before:
+            merged.append(deck)
+        else:
+            # Both changed it, so add the note types that are new outside to the version edited here.
+            known = before["note_types"] if before else {}
+            added = {
+                mid: m for mid, m in theirs.note_types.items() if str(mid) not in known and mid not in deck.note_types
+            }
+            merged.append(replace(deck, note_types={**deck.note_types, **added}))
+    current_ids = {d.deck_id for d in current}
+    # A deck missing here was removed in Settings, unless it's new or was changed again outside.
+    merged += [d for d in outside if d.deck_id not in current_ids and d.to_config() != saved_by_id.get(d.deck_id)]
+    return merged
 
 
 class SettingsDialog(QDialog):
@@ -729,7 +762,7 @@ class SettingsDialog(QDialog):
         update_opts_layout.setContentsMargins(20, 0, 0, 0)
         update_opts_layout.setSpacing(6)
 
-        self.imp_auto_update_check = QCheckBox("Automatically update linked decks when they change on Jiten")
+        self.imp_auto_update_check = QCheckBox("Update automatically")
         self.imp_auto_update_check.setToolTip(
             "Checks for updates on the main deck screen and adds new cards automatically.\n"
             "If removal is enabled below, updates also remove untouched new cards\n"
@@ -743,7 +776,7 @@ class SettingsDialog(QDialog):
         )
         update_opts_layout.addWidget(self.imp_remove_unstudied_check)
         updates_layout.addWidget(self._imp_update_opts)
-        self.imp_updates_enabled_check.toggled.connect(self._imp_update_opts.setEnabled)
+        self.imp_updates_enabled_check.toggled.connect(self._imp_update_opts.setVisible)
         body_layout.addWidget(updates_box)
 
         layout.addWidget(self.imp_body)
@@ -810,12 +843,16 @@ class SettingsDialog(QDialog):
         self.ci_sentences_check.toggled.connect(self._update_ci_sentence_controls)
         box_layout.addWidget(self.ci_sentences_check)
 
-        self.ci_furigana_check = QCheckBox("Show furigana on example sentences")
-        box_layout.addWidget(self.ci_furigana_check)
-
         self._ci_sent_opts = QWidget()
-        self._ci_sent_form = form_layout(self._ci_sent_opts)
-        self._ci_sent_form.setContentsMargins(20, 2, 0, 8)
+        sent_opts_layout = QVBoxLayout(self._ci_sent_opts)
+        sent_opts_layout.setContentsMargins(20, 0, 0, 0)
+        sent_opts_layout.setSpacing(6)
+        self.ci_furigana_check = QCheckBox("Show furigana on example sentences")
+        sent_opts_layout.addWidget(self.ci_furigana_check)
+
+        sent_form_box = QWidget()
+        self._ci_sent_form = form_layout(sent_form_box)
+        self._ci_sent_form.setContentsMargins(0, 2, 0, 8)
         self._ci_sent_form.setSpacing(6)
         self._ci_sent_form.setFieldGrowthPolicy(_FIELDS_AT_SIZE_HINT)
 
@@ -867,6 +904,7 @@ class SettingsDialog(QDialog):
         self.ci_status_btn.setMenu(self._ci_status_menu)
         self.ci_status_btn.setToolTip("Limit Readable / i+1 sentences to media in your chosen Jiten lists.")
         self._ci_sent_form.addRow(self._ci_status_label, self.ci_status_btn)
+        sent_opts_layout.addWidget(sent_form_box)
         box_layout.addWidget(self._ci_sent_opts)
 
         self.ci_tts_check = QCheckBox("Show Jiten TTS play buttons")
@@ -903,7 +941,7 @@ class SettingsDialog(QDialog):
         box_layout = QVBoxLayout(box)
         box_layout.setSpacing(6)
 
-        box_layout.addWidget(QLabel("Default Jiten states to suspend:"))
+        box_layout.addWidget(QLabel("Suspend words that are:"))
         states_row = QHBoxLayout()
         states_row.setContentsMargins(12, 0, 0, 0)
         states_row.setSpacing(16)
@@ -1122,8 +1160,7 @@ class SettingsDialog(QDialog):
                 self.dt_unsuspend_all_btn.setEnabled(can_unsuspend_all)
 
     def _update_ci_rank_controls(self, _checked: bool = True) -> None:
-        ranks_on = self.ci_ranks_check.isChecked()
-        self._ci_rank_opts.setEnabled(ranks_on)
+        self._ci_rank_opts.setVisible(self.ci_ranks_check.isChecked())
 
     def _reset_ci_loaded_lists(self) -> None:
         self._ci_loaded_lists = None
@@ -1208,9 +1245,7 @@ class SettingsDialog(QDialog):
             self._emit_preview()
 
     def _update_ci_sentence_controls(self, checked: bool = True) -> None:
-        enabled = bool(checked)
-        self.ci_furigana_check.setEnabled(enabled)
-        self._ci_sent_opts.setEnabled(enabled)
+        self._ci_sent_opts.setVisible(bool(checked))
         self._update_ci_readable_status_visible()
 
     def _update_ci_readable_status_visible(self, _index: int = 0) -> None:
@@ -1324,11 +1359,10 @@ class SettingsDialog(QDialog):
         self.sync_button.setToolTip(tip)
         self.full_button.setToolTip(tip)
 
-    def _update_backup_keep_enabled(self, _index: int = 0) -> None:
-        enabled = self.backup_combo.currentData() != "off"
-        self._backup_keep_label.setEnabled(enabled)
-        self.backup_keep_spin.setEnabled(enabled)
-        self._backup_unit_label.setEnabled(enabled)
+    def _update_backup_keep_visible(self, _index: int = 0) -> None:
+        backups_on = self.backup_combo.currentData() != "off"
+        for widget in (self._backup_keep_label, self.backup_keep_spin, self._backup_unit_label):
+            widget.setVisible(backups_on)
 
     def _update_deck_buttons(self, row: int = -1) -> None:
         selected = row >= 0
@@ -1374,8 +1408,8 @@ class SettingsDialog(QDialog):
         self.backup_combo.setCurrentIndex(max(0, self.backup_combo.findData(self.settings.auto_backup)))
         self.backup_keep_spin.setValue(self.settings.backup_keep)
         self._backup_unit_label.setText("backup" if int(self.settings.backup_keep) == 1 else "backups")
-        self._update_backup_keep_enabled()
-        self.backup_combo.currentIndexChanged.connect(self._update_backup_keep_enabled)
+        self._update_backup_keep_visible()
+        self.backup_combo.currentIndexChanged.connect(self._update_backup_keep_visible)
         self._refresh_decks()
 
         cov = self.settings.coverage
@@ -1415,7 +1449,7 @@ class SettingsDialog(QDialog):
         self.imp_add_sync_check.setChecked(imp.add_to_jiten_sync)
         updates_on = bool(getattr(imp, "enable_deck_updates", True))
         self.imp_updates_enabled_check.setChecked(updates_on)
-        self._imp_update_opts.setEnabled(updates_on)
+        self._imp_update_opts.setVisible(updates_on)
         self.imp_auto_update_check.setChecked(bool(getattr(imp, "auto_update_linked_decks", False)))
         self.imp_remove_unstudied_check.setChecked(bool(getattr(imp, "remove_removed_new_cards", True)))
         self._update_imp_sync_checkbox()
@@ -1844,7 +1878,7 @@ class SettingsDialog(QDialog):
     def sync_external_state(self, settings: Settings) -> None:
         """Keeps state fresh when modified outside Settings (pins, collapse, sort, width, prefs).
 
-        Coverage changes land here too, so the update checkbox and rank choices are only replaced when their
+        Coverage changes land here too, so the sort, update checkbox and rank choices are only replaced when their
         saved value changed. Otherwise unsaved edits would be lost.
         """
         self.settings.coverage.collapsed = settings.coverage.collapsed
@@ -1852,8 +1886,12 @@ class SettingsDialog(QDialog):
         self.settings.coverage.sort_by = settings.coverage.sort_by
         self.settings.coverage.sort_order = settings.coverage.effective_sort_order
         self.settings.coverage.width = settings.coverage.width
+        cov_saved = self._saved_config.get("coverage")
+        sort_changed = not isinstance(cov_saved, dict) or (cov_saved.get("sort_by"), cov_saved.get("sort_order")) != (
+            settings.coverage.sort_by, settings.coverage.effective_sort_order
+        )
         idx = self.cov_sort_combo.findData(settings.coverage.sort_by)
-        if idx >= 0 and self.cov_sort_combo.currentIndex() != idx:
+        if sort_changed and idx >= 0 and self.cov_sort_combo.currentIndex() != idx:
             self.cov_sort_combo.blockSignals(True)
             self.cov_sort_combo.setCurrentIndex(idx)
             self.cov_sort_combo.blockSignals(False)
@@ -1873,7 +1911,6 @@ class SettingsDialog(QDialog):
             self.imp_remove_unstudied_check.setChecked(remove_new)
             self.imp_remove_unstudied_check.blockSignals(False)
 
-        cov_saved = self._saved_config.get("coverage")
         if isinstance(cov_saved, dict):
             cov_saved["collapsed"] = settings.coverage.collapsed
             cov_saved["pinned_deck_ids"] = list(settings.coverage.pinned_deck_ids)
@@ -1883,7 +1920,12 @@ class SettingsDialog(QDialog):
         if isinstance(imp_saved, dict):
             imp_saved["download_prefs"] = prefs_dict
             imp_saved["remove_removed_new_cards"] = remove_new
-            imp_saved["custom_note_type_maps"] = {str(k): dict(v) for k, v in nt_maps.items()}
+            # to_config leaves the maps out when there are none, so this has to as well.
+            maps = self.settings.importer.to_config().get("custom_note_type_maps")
+            if maps:
+                imp_saved["custom_note_type_maps"] = maps
+            else:
+                imp_saved.pop("custom_note_type_maps", None)
 
         ci_ext = settings.card_info
         self.settings.card_info.show_overall_rank = ci_ext.show_overall_rank
@@ -1907,9 +1949,9 @@ class SettingsDialog(QDialog):
 
     def reload_decks(self, decks: list[DeckSync]) -> None:
         """Updates the deck list when Deck Importer or auto-pruning changes decks while Settings is open."""
-        self.settings.decks = list(decks)
+        self.settings.decks = _merge_outside_decks(self.settings.decks, self._saved_config.get("decks") or [], decks)
         self._refresh_decks()
-        self._saved_config["decks"] = [d.to_config() for d in self.settings.decks]
+        self._saved_config["decks"] = [d.to_config() for d in decks]
 
     def refresh_status(self) -> None:
         meta = self.get_status() or {}

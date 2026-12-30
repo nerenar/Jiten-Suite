@@ -331,6 +331,7 @@ def main() -> int:
         b_tori = add_card(did_b, "鳥", "とり", "bird", 103)
 
         auth = col.sync_login("testuser", "testpass", endpoint)
+        auth.endpoint = endpoint
         col.full_upload_or_download(auth=auth, server_usn=None, upload=True)
         col.close()
 
@@ -375,6 +376,7 @@ def main() -> int:
         phone_col_path = os.path.join(phone_dir, "collection.anki2")
         phone_col = Collection(phone_col_path)
         phone_auth = phone_col.sync_login("testuser", "testpass", endpoint)
+        phone_auth.endpoint = endpoint
         phone_col.full_upload_or_download(auth=phone_auth, server_usn=None, upload=False)
         assert phone_col.get_card(b_neko).queue == 0
         phone_col.close()

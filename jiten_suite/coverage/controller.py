@@ -23,6 +23,7 @@ from ..covers import CoverCache
 from ..imported_decks import ImportedDeckLink, ImportedDeckStore
 from ..qt_helpers import open_url_safely
 from ..settings import (
+    MAX_MAX_DECKS,
     VALID_SORT_BY,
     VALID_WIDTHS,
     Settings,
@@ -460,6 +461,12 @@ class CoverageController:
             or (cov.show_known_words and not prev_cov.show_known_words)
             or (cov.show_sentence_stats and not prev_cov.show_sentence_stats and active == "in_anki")
             or active not in cache.tabs
+            or (
+                active != "in_anki"
+                and cov.max_decks > prev_cov.max_decks
+                and cache.tabs[active].has_more
+                and len(cache.tabs[active].decks) < cov.max_decks
+            )
         )
         needs_covers = cov.show_thumbnails and (
             not prev_cov.show_thumbnails
@@ -806,6 +813,7 @@ class CoverageController:
         gen = self.get_profile_gen()
         profile_name = self.get_profile_name()
         cover_limit = self._visible_limit(settings)
+        page_limit = min(MAX_MAX_DECKS, max(25, cover_limit))
         want_known = cov.show_known_words and (
             force
             or ignore_stale
@@ -866,7 +874,7 @@ class CoverageController:
                     source=target_tab,
                     sort_by=cov.sort_by,
                     sort_order=cov.sort_order_int,
-                    limit=25,
+                    limit=page_limit,
                 )
             known = client.known_word_amounts() if want_known else None
             if cov.show_thumbnails and page.decks:

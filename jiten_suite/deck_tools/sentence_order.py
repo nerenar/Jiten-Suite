@@ -89,6 +89,7 @@ class SentenceWords:
     parsed: bool = False
     unknown: dict[WordForm, int] = field(default_factory=dict)  # {word form: frequency rank, 0 if unranked}
     spellings: dict[WordForm, str] = field(default_factory=dict)
+    rarest: int = 0  # Rank of the rarest word, known or not. Orders sentences without unknown words.
 
 
 @dataclass(frozen=True)
@@ -108,8 +109,26 @@ def sentence_from_field(value: str | None) -> str:
     return _SPACE.sub("" if _FURIGANA.search(text) else " ", strip_ruby(text)).strip()
 
 
+def reasons_text(reasons: dict[str, int]) -> str:
+    """The reasons in parentheses, such as " (3 empty field, 2 no Japanese)". A single one needs no count."""
+    if not reasons:
+        return ""
+    if len(reasons) == 1:
+        return f" ({next(iter(reasons))})"
+    return f" ({', '.join(f'{count:,} {reason}' for reason, count in reasons.items())})"
+
+
+def _why_not_sent(text: str) -> str:
+    """Why a sentence isn't sent to Jiten, or "" if it is."""
+    if not text:
+        return "empty field"
+    if len(text) > MAX_SENTENCE_CHARS:
+        return "too long"
+    return "" if has_japanese(text) else "no Japanese"
+
+
 def _counts(word: dict[str, Any]) -> bool:
-    if int(word["wordId"]) in NAME_ENTRY_IDS or not KNOWN_STATES.isdisjoint(word.get("knownState") or ()):
+    if int(word["wordId"]) in NAME_ENTRY_IDS:
         return False
     types = word.get("partsOfSpeech") or [""]
     return types[0] not in FUNCTION_WORD_TYPES
@@ -161,7 +180,7 @@ def find_unknown_words(
 ) -> dict[str, SentenceWords]:
     """Splits sentences with Jiten's parser and keeps the words the user doesn't know."""
     out: dict[str, SentenceWords] = {}
-    wanted = dict.fromkeys(text for text in sentences if len(text) <= MAX_SENTENCE_CHARS and has_japanese(text))
+    wanted = dict.fromkeys(text for text in sentences if not _why_not_sent(text))
     progress = progress or SentenceProgress()
     progress.chars_left = sum(map(len, wanted))
     progress.minute_ends = time.monotonic() + 60
@@ -172,18 +191,25 @@ def find_unknown_words(
         for text, tokens in zip(batch, data["tokens"]):
             unknown: dict[WordForm, int] = {}
             spellings: dict[WordForm, str] = {}
+            rarest = 0
             for token in tokens:
                 form = (token["wordId"], token["readingIndex"])
                 word = words.get(form)
-                if word is not None and _counts(word):
-                    unknown[form] = int(word.get("frequencyRank") or 0)
+                if word is None or not _counts(word):
+                    continue
+                rank = int(word.get("frequencyRank") or 0)
+                rarest = max(rarest, rank or UNRANKED)
+                if KNOWN_STATES.isdisjoint(word.get("knownState") or ()):
+                    unknown[form] = rank
                     spellings[form] = str(word.get("spelling") or "")
-            out[text] = SentenceWords(parsed=bool(tokens), unknown=unknown, spellings=spellings)
+            out[text] = SentenceWords(parsed=bool(tokens), unknown=unknown, spellings=spellings, rarest=rarest)
     return out
 
 
 def order_sentences(sentences: list[SentenceWords]) -> list[SentencePlace]:
     """Fewest unknown words first, then the most common unknown words, then the current order.
+
+    Sentences without unknown words go by their rarest word instead.
 
     A word counts as known once an earlier card has shown it. As on Jiten, knowing a
     kanji form also covers the word's kana forms, but not the other way around.
@@ -198,7 +224,7 @@ def order_sentences(sentences: list[SentenceWords]) -> list[SentencePlace]:
                 kana_forms.setdefault(form[0], set()).add(form)
 
     def key(idx: int) -> tuple[int, int, int]:
-        rarest = max((rank or UNRANKED for rank in left[idx].values()), default=0)
+        rarest = max((rank or UNRANKED for rank in left[idx].values()), default=sentences[idx].rarest)
         return len(left[idx]), rarest, idx
 
     heap = [key(idx) for idx, item in enumerate(sentences) if item.parsed]
@@ -229,6 +255,14 @@ class SentenceCard:
     note_id: int
     sentence: str
     template_name: str = ""
+    label: str = ""  # Shown in the preview if there's no sentence. Never sent to Jiten.
+    not_sent: str = ""  # Why the sentence can't be checked, or "" if it can.
+
+
+def _note_label(fields: list[str]) -> str:
+    """Something to recognize a note by: its first field with Japanese, or else its first field with text."""
+    texts = [text for text in map(sentence_from_field, fields) if text]
+    return next(filter(has_japanese, texts), texts[0] if texts else "")
 
 
 def _new_card_filter(col: Any, deck_id: int, include_subdecks: bool) -> str:
@@ -294,7 +328,9 @@ def collect_sentence_cards(
         fields = str(flds or "").split("\x1f")
         sentence = sentence_from_field(fields[index]) if index is not None and index < len(fields) else ""
         template = templates[ord_] if per_note[nid] > 1 and ord_ < len(templates) else ""
-        cards.append(SentenceCard(int(cid), int(nid), sentence, template))
+        label = "" if sentence else _note_label(fields)
+        not_sent = f'no "{field_name}" field' if index is None else _why_not_sent(sentence)
+        cards.append(SentenceCard(int(cid), int(nid), sentence, template, label, not_sent))
     return deck_name, cards
 
 
@@ -315,23 +351,25 @@ def plan_sentence_order(
 
     ordered: list[RepositionItem] = []
     totals: Counter[int] = Counter()
+    reasons: Counter[str] = Counter()
     places = order_sentences(sentences)
     for place in places:
         words = sentences[place.index]
         for card in notes[place.index]:
             if place.unknown_count is None:
-                detail = "no sentence"
+                detail = card.not_sent or "no words found by Jiten"  # Its parser skips a few words, such as ばった.
+                reasons[detail] += 1
             else:
                 totals[min(place.unknown_count, 2)] += 1
                 spellings = [words.spellings[form] for form in place.new_words if words.spellings.get(form)]
                 detail = f"i+{place.unknown_count}" + (f": {'、'.join(spellings)}" if spellings else "")
-            ordered.append(RepositionItem(card.card_id, card.sentence, "", None, card.template_name, detail))
+            ordered.append(RepositionItem(card.card_id, card.sentence or card.label, "", None, card.template_name, detail))
 
     matched = sum(totals.values())
     unmatched = len(cards) - matched
     summary = f"As you reach each card: i+0: {totals[0]:,} · i+1: {totals[1]:,} · i+2 or more: {totals[2]:,}"
     if unmatched:
-        summary += f" · No sentence: {unmatched:,}"
+        summary += f" · Not sorted: {unmatched:,}{reasons_text(dict(reasons.most_common()))}"
     if places and (places[0].unknown_count or 0) > 1:
         summary += (
             "\nNo i+1 sentences yet, so this starts with the easiest ones."
@@ -348,4 +386,5 @@ def plan_sentence_order(
         ordered=ordered,
         include_subdecks=include_subdecks,
         summary=summary,
+        unmatched_reasons=dict(reasons.most_common()),
     )

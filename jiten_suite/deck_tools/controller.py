@@ -94,6 +94,7 @@ class DeckToolsController:
         imported_store: ImportedDeckStore | None = None,
         on_update_linked_deck: Callable[[int], None] | None = None,
         on_link_anki_deck: Callable[[int], None] | None = None,
+        on_unlink_anki_deck: Callable[[int], None] | None = None,
         has_cached_update: Callable[[int], bool] | None = None,
         on_status_changed: Callable[[], None] | None = None,
     ):
@@ -113,6 +114,7 @@ class DeckToolsController:
         self.imported_store = imported_store
         self.on_update_linked_deck = on_update_linked_deck
         self.on_link_anki_deck = on_link_anki_deck
+        self.on_unlink_anki_deck = on_unlink_anki_deck
         self.has_cached_update = has_cached_update
         self.on_status_changed = on_status_changed
 
@@ -325,6 +327,12 @@ class DeckToolsController:
                         lambda _checked=False, did=int(deck_id): self.on_update_linked_deck(did)  # type: ignore[misc]
                     )
                     menu.addAction(act_update)
+                if self.on_unlink_anki_deck is not None:
+                    act_unlink = QAction("Unlink from Jiten…", menu)
+                    act_unlink.triggered.connect(
+                        lambda _checked=False, did=int(deck_id): self.on_unlink_anki_deck(did)  # type: ignore[misc]
+                    )
+                    menu.addAction(act_unlink)
             elif self.on_link_anki_deck is not None:
                 act_link = QAction("Link to Jiten…", menu)
                 act_link.triggered.connect(
@@ -1235,6 +1243,8 @@ class DeckToolsController:
             on_field_chosen=self._save_sentence_field,
             on_cancel_preview=self._cancel_reorder_preview,
             get_progress=lambda: self._reorder_progress,
+            saved_order=self._saved_reorder_order(),
+            on_order_chosen=self._save_reorder_order,
             on_apply=self._apply_reorder_plan,
         )
         dlg.finished.connect(self._on_reorder_dialog_closed)
@@ -1304,6 +1314,22 @@ class DeckToolsController:
     def _list_note_fields(self, deck_id: int, include_subdecks: bool) -> list[str]:
         col = getattr(self.mw, "col", None)
         return [] if col is None or self.anki_closing() else list_note_fields(col, deck_id, include_subdecks)
+
+    def _reorder_order_key(self) -> str:
+        return f"reorder_order:{self.get_profile_name()}"
+
+    def _saved_reorder_order(self) -> dict[str, str]:
+        """The sort order and frequency list last chosen in the reorder window."""
+        try:
+            return dict(self.store.get_meta(self._reorder_order_key()))
+        except Exception:
+            return {}
+
+    def _save_reorder_order(self, name: str, value: str) -> None:
+        try:
+            self.store.set_meta(self._reorder_order_key(), {**self._saved_reorder_order(), name: value})
+        except Exception as error:
+            print(f"Jiten Suite: could not save the sort order: {error!r}")
 
     def _sentence_fields_key(self) -> str:
         return f"sentence_fields:{self.get_profile_name()}"

@@ -2,7 +2,7 @@
 
 import sys
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 # Only wire into Anki when running inside it, so the pure modules can be imported and tested on
 # their own without pulling in Qt.
